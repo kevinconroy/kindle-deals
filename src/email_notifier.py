@@ -78,13 +78,13 @@ class EmailNotifier:
         if cover_url:
             book_html += f"""
             <div class="book-cover">
-                <img src="{cover_url}" alt="{title}">
+                <a href="{amazon_link}" class="book-link"><img src="{cover_url}" alt="{title}"></a>
             </div>
 """
 
         book_html += f"""
             <div class="book-details">
-                <div class="book-title">{title}</div>
+                <div class="book-title"><a href="{amazon_link}" class="book-link">{title}</a></div>
 """
 
         # Add author if available
@@ -256,6 +256,14 @@ class EmailNotifier:
             color: #232f3e;
             margin: 0 0 4px 0;
             line-height: 1.3;
+        }}
+        .book-title a.book-link {{
+            color: #232f3e;
+            text-decoration: none;
+        }}
+        .book-cover a.book-link {{
+            display: block;
+            border: 0;
         }}
         .book-author {{
             font-size: 14px;

@@ -275,3 +275,17 @@ def test_needs_manual_purchase_shows_warning():
     html = EmailNotifier.generate_email_html(books)
     assert 'Manual purchase needed' in html
     assert 'Buy now on Amazon' in html  # not auto-bought, so still a buy link
+
+
+def test_cover_and_title_link_to_the_book():
+    """Cover image and title are clickable, using the same link as the buy button."""
+    import re
+    books = [{'asin': 'B001234567', 'title': 'The Great Gatsby', 'author': 'F. Scott',
+              'cover_url': 'https://example.com/cover.jpg', 'price': 2.99, 'list_price': 9.99}]
+
+    html = EmailNotifier.generate_email_html(books)
+    link = 'https://www.amazon.com/dp/B001234567'
+
+    assert re.search(r'<a href="' + re.escape(link) + r'"[^>]*>\s*<img src="https://example.com/cover.jpg"', html)
+    assert re.search(r'<a href="' + re.escape(link) + r'"[^>]*>The Great Gatsby</a>', html)
+    assert re.search(r'<a href="' + re.escape(link) + r'" class="buy-button"', html)

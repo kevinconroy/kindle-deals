@@ -556,3 +556,12 @@ def test_clear_unowned_flag_never_touches_purchases(clean_db):
 
     assert clean_db.clear_unowned_flag('B0BOUGHT02') is False
     assert clean_db.get_book('B0BOUGHT02')['has_owned_copy'] == 1
+
+
+def test_get_unchecked_recommendation_asins_skips_print_isbns(clean_db):
+    """ISBN-10 recommendations are print editions: they never have a Kindle price."""
+    clean_db.add_book('B0SOURCE01', title='Source sample')
+    for rec in ('B0KINDLE01', '1914937112', '043942089X'):
+        clean_db.add_recommendation('B0SOURCE01', rec)
+
+    assert clean_db.get_unchecked_recommendation_asins() == ['B0KINDLE01']

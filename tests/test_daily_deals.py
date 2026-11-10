@@ -120,11 +120,50 @@ def test_scrape_daily_deals_returns_empty_on_login_page():
 
 def test_scrape_daily_deals_returns_empty_on_captcha():
     page = _FakePage({
-        'form[action*="captcha"]': [_FakeElement({})],
+        'form[action*="captcha" i]': [_FakeElement({})],
         'a[href*="/dp/"]': [_link('/dp/B000FBJHDA')],
     })
 
     assert check_deals.scrape_daily_deals(page) == []
+
+
+def test_scrape_daily_deals_ignores_footer_links():
+    """A blocked deals page still has footer ads with /dp/ links; they are not deals."""
+    page = _FakePage({
+        'a[href*="/dp/"]': [
+            _link('/dp/product/B084KP3NG6?plattr=SCFOOT&ref_=footer_ACB'),
+            _link('/dp/B0DVBL912R?plattr=ACOMFO&ie=UTF-8&ref_=footer_pay_sbcc'),
+            _link('/dp/B000FBJHDA/ref=deals'),
+        ],
+    })
+
+    assert check_deals.scrape_daily_deals(page) == ['B000FBJHDA']
+
+
+class _CheckpointPage(_FakePage):
+    """Amazon redirects to an "I am human" checkpoint instead of the deals page."""
+
+    def goto(self, url, **kwargs):
+        self.url = 'https://www.amazon.com/checkpoint/continue?token=v1.abc'
+
+
+def test_scrape_daily_deals_returns_empty_on_human_check_redirect(caplog):
+    page = _CheckpointPage({'a[href*="/dp/"]': [_link('/dp/B000FBJHDA')]})
+
+    with caplog.at_level('ERROR'):
+        assert check_deals.scrape_daily_deals(page) == []
+
+    assert any('human' in r.getMessage().lower() for r in caplog.records)
+
+
+def test_is_bot_check_detects_interstitial_and_checkpoint():
+    assert check_deals.is_bot_check(_FakePage({'form[action*="captcha" i]': [_FakeElement({})]}))
+    checkpoint = _FakePage({})
+    checkpoint.url = 'https://www.amazon.com/checkpoint/continue?token=x'
+    assert check_deals.is_bot_check(checkpoint)
+    normal = _FakePage({})
+    normal.url = 'https://www.amazon.com/dp/B000FBJHDA'
+    assert not check_deals.is_bot_check(normal)
 
 
 def test_scrape_daily_deals_warns_when_page_yields_nothing(caplog):
@@ -231,3 +270,123 @@ def test_daily_deals_force_rechecks_asins_already_checked_today(_phase_env):
     check_deals.check_daily_deals_phase(None, db, check_delay=0, force=True)
 
     assert _phase_env == ['B000FBJHDA']  # re-checked despite today's record
+
+
+def test_daily_deals_go_to_recommended_section_not_tracked():
+    """Daily deals match by author/series/recommendation — they are not tracked samples."""
+    tracked = [{'asin': 'B0TRACKED1'}]
+    daily = [{'asin': 'B0DAILY001', 'match_reason': 'Same author: X'},
+             {'asin': 'B0TRACKED1', 'match_reason': 'Same author: X'}]
+    phase3 = [{'asin': 'B0REC00001'}, {'asin': 'B0DAILY001'}]
+
+    tracked_out, recommended_out = check_deals.assign_deal_sections(tracked, daily, phase3)
+
+    assert [d['asin'] for d in tracked_out] == ['B0TRACKED1']
+    assert [d['asin'] for d in recommended_out] == ['B0DAILY001', 'B0REC00001']
+
+
+class _ClearingPage(_FakePage):
+    """Serves a checkpoint until `clears_after` polls, then the real page."""
+
+    def __init__(self, selectors, clears_after):
+        super().__init__(selectors)
+        self.clears_after = clears_after
+        self.polls = 0
+        self.slept = 0
+        self.gotos = []
+
+    def goto(self, url, **kwargs):
+        self.gotos.append(url)
+        self.url = 'https://www.amazon.com/checkpoint/continue?token=x' if self.polls < self.clears_after else url
+
+    def wait_for_timeout(self, ms):
+        self.slept += ms
+        self.polls += 1
+        if self.polls >= self.clears_after and '/checkpoint/' in (self.url or ''):
+            self.url = 'https://www.amazon.com/after-check'
+
+    def wait_for_load_state(self, *args, **kwargs):
+        pass
+
+
+def test_wait_for_human_returns_when_check_cleared():
+    page = _ClearingPage({}, clears_after=3)
+    page.url = 'https://www.amazon.com/checkpoint/continue?token=x'
+
+    assert check_deals.wait_for_human(page, timeout_seconds=60, poll_seconds=1) is True
+    assert page.polls == 3
+
+
+def test_wait_for_human_times_out():
+    page = _ClearingPage({}, clears_after=999)
+    page.url = 'https://www.amazon.com/checkpoint/continue?token=x'
+
+    assert check_deals.wait_for_human(page, timeout_seconds=3, poll_seconds=1) is False
+
+
+def test_handle_bot_check_headless_records_unresolved():
+    check_deals.BOT_CHECKS.clear()
+    page = _FakePage({})
+    page.url = 'https://www.amazon.com/checkpoint/continue?token=x'
+
+    assert check_deals.handle_bot_check(page, 'daily deals', 'https://x/deals', wait_seconds=0) is False
+    assert [(e['where'], e['resolved']) for e in check_deals.BOT_CHECKS] == [('daily deals', False)]
+
+
+def test_handle_bot_check_waits_for_human_then_reloads():
+    check_deals.BOT_CHECKS.clear()
+    page = _ClearingPage({}, clears_after=2)
+    page.url = 'https://www.amazon.com/checkpoint/continue?token=x'
+
+    assert check_deals.handle_bot_check(page, 'daily deals', 'https://x/deals', wait_seconds=60) is True
+    assert page.gotos == ['https://x/deals']
+    assert [(e['where'], e['resolved']) for e in check_deals.BOT_CHECKS] == [('daily deals', True)]
+
+
+def test_scrape_daily_deals_waits_through_human_check():
+    check_deals.BOT_CHECKS.clear()
+    page = _ClearingPage({'a[href*="/dp/"]': [_link('/dp/B000FBJHDA')]}, clears_after=2)
+
+    assert check_deals.scrape_daily_deals(page, bot_wait=60) == ['B000FBJHDA']
+
+
+def test_bot_check_alert_threshold():
+    def ev(where, resolved=False):
+        return {'where': where, 'url': 'u', 'resolved': resolved}
+
+    assert check_deals.needs_bot_check_alert([ev('daily deals')])
+    assert not check_deals.needs_bot_check_alert([ev('daily deals', resolved=True)])
+    assert not check_deals.needs_bot_check_alert([ev('product B0X')] * 4)
+    assert check_deals.needs_bot_check_alert([ev('product B0X')] * 5)
+    assert not check_deals.needs_bot_check_alert([])
+
+
+def test_is_error_page_detects_amazon_500():
+    page = _FakePage({})
+    page.url = 'https://www.amazon.com/error/500'
+    assert check_deals.is_error_page(page)
+    page.url = 'https://www.amazon.com/dp/B000FBJHDA'
+    assert not check_deals.is_error_page(page)
+
+
+class _ErrorPage(_FakePage):
+    def goto(self, url, **kwargs):
+        self.url = 'https://www.amazon.com/error/500'
+
+    def wait_for_load_state(self, *args, **kwargs):
+        pass
+
+
+def test_scrapers_flag_error_pages_as_transient():
+    page = _ErrorPage({})
+    assert check_deals.scrape_book_info(page, 'B000FBJHDA') == {'transient_error': True}
+    assert check_deals.scrape_book_title_author(page, 'B000FBJHDA') == {'transient_error': True}
+
+
+def test_scrape_daily_deals_reports_amazon_error_page(caplog):
+    page = _ErrorPage({'a[href*="/dp/"]': [_link('/dp/B000FBJHDA')]})
+
+    with caplog.at_level('WARNING'):
+        assert check_deals.scrape_daily_deals(page) == []
+
+    assert any('error page' in r.getMessage().lower() for r in caplog.records)

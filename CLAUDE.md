@@ -185,7 +185,10 @@ The application consists of these main modules:
 4. **email_notifier.py** - Email notification system
    - Sends HTML emails via SMTP
    - Generates formatted deal notifications with book covers
-   - Two-section layout: "Tracked Deals" and "Recommended Deals" (with backward-compatible flat layout)
+   - Two-section layout: "Tracked Deals" (your own samples, Phase 1 only) and "Recommended Deals"
+     (daily-deal author/series/also-bought matches from Phase 2 plus Phase 3), deduped by ASIN in
+     `assign_deal_sections()` (with backward-compatible flat layout)
+   - Cover image and title link to the product page, same URL as the buy button
    - Shows current price, list price, and previous price for comparison
    - Displays both overall savings and new price drops
    - Supports Gmail SMTP (configurable)
@@ -223,6 +226,30 @@ The application consists of these main modules:
      keeps the title before `:`/`(` and turns other punctuation (except apostrophes) into spaces
    - Runs headed per `sync.headless` (same digital-console sign-in problem as the sync)
 
+9. **price_parser.py** - Kindle price extraction (pure functions, shared by both scrapers)
+   - Kindle Unlimited books show a "$0.00" KU offer beside the real buy price, and print product
+     pages (e.g. ISBN-10 recommendations) show a "$0.00" KU format swatch. Page-wide selectors
+     picked those up and emailed KU/print books as FREE deals.
+   - The buy box labels are authoritative: "Kindle Price: $X", "Digital List Price: $Y" ("Print List
+     Price" is ignored — it is the paperback price and would fake 50%-off deals),
+     or KU's ".kindleExtraMessage" "$X to buy". Fallbacks are Kindle-specific elements only
+     (`KINDLE_PRICE_SELECTORS`), never `#price`/`#corePrice`/`#rightCol`/the selected swatch,
+     which give the paperback price on print pages.
+   - A $0.00 price is only accepted when the buy box literally says "Kindle Price: $0.00";
+     otherwise there is no price and the book is skipped.
+   - Bot checks: `is_bot_check()` in check_deals detects Amazon's "Click the button below to
+     continue shopping" interstitial (form posting to `/errors_page/validateCaptcha`, matched
+     case-insensitively) and the "I am human" checkbox page (redirect to `/checkpoint/continue`).
+     The check is never automated; a human has to complete it. `handle_bot_check()` makes that
+     cheap: in a visible browser it prints a prompt and waits (`scraping.bot_check_wait_seconds`,
+     default 300) for the person to clear it, then reloads and continues. Headless runs can't
+     wait, so the page is skipped and recorded in `BOT_CHECKS`; if the daily deals page was
+     blocked, Phase 2 is retried in a visible browser. A run ending with the deals page (or 5+
+     product pages) still blocked sends a "needs a human check" alert email. On
+     2026-11-10 the daily deals page was stuck behind the checkbox, and Phase 2 had been
+     "finding" only the footer's Amazon-card ad link; footer links (`ref_=footer`, `plattr=`)
+     are now ignored so a blocked page reports 0 deals and logs the human-check error.
+
 ### Scripts
 
 **Main Workflow:**
@@ -241,7 +268,8 @@ The application consists of these main modules:
    - Classifies items as sample (`is_sample=1`) or owned (`is_sample=0`)
    - Early-stop optimization: stops after N consecutive known ASINs (configurable, default 10)
    - Auto-adds uncollected samples to a configurable collection (e.g., "Read Me 2026")
-   - Also scrapes "also bought" recommendations for each sample
+   - Also scrapes "also bought" recommendations for each sample, skipping ISBN-10 ASINs
+     (print editions — no Kindle price); `get_unchecked_recommendation_asins()` skips them too
    - `--force` disables early stopping and enables removal tracking, and clears `has_owned_copy`
      for ASINs the full scan saw only as a sample. The dual-state check also fires for Kindle
      Unlimited / Prime Reading borrows (a `KindleEBook` under the same ASIN); once returned, the
@@ -249,7 +277,7 @@ The application consists of these main modules:
    - `--skip-collections` skips collection management
 2. **check_deals.py** - Checks book prices, daily deals, and recommended books via web scraping, sends notifications
    - Phase 1: Sample book price checks (also auto-purchases eligible samples — see `auto_purchase` config — paying with Rewards points and flagging them as "Auto-purchased" in the email)
-   - Phase 2: Daily deals matching (by author, series, or recommendation)
+   - Phase 2: Daily deals matching (by author, series, or recommendation) — emailed under Recommended
    - Phase 3: Parallel recommendation price checking using ThreadPoolExecutor with configurable concurrency
    - Supports `--skip-samples`, `--skip-daily`, and `--skip-recommendations` flags for granular control
 3. **send_notification.py** - Sends test email notifications
@@ -434,6 +462,8 @@ Configuration is stored in `config.yaml` (created from `config.yaml.example`).
 - `element_timeout`: Element wait timeout in milliseconds
 - `check_delay`: Delay between checking different books
 - `action_delay`: Delay between page actions
+- `bot_check_wait_seconds`: In a visible browser, how long to wait for you to complete Amazon's
+  human check before skipping the page (default 300; 0 = never wait)
 
 **sync** - Library sync settings
 - `headless`: Run the library sync headless (default: falls back to `scraping.headless`).

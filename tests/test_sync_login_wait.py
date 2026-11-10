@@ -116,3 +116,10 @@ def test_full_scan_clears_owned_flag_for_sample_only_asins():
 
     assert cleared == 1
     assert db.cleared == ['B0SAMPLE01']
+
+
+def test_is_kindle_asin_rejects_print_isbns():
+    assert sync_library.is_kindle_asin('B0BVK8GCGR')
+    assert sync_library.is_kindle_asin('B000FBFMFM')
+    assert not sync_library.is_kindle_asin('1914937112')
+    assert not sync_library.is_kindle_asin('043942089X')

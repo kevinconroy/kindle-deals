@@ -77,6 +77,19 @@ def resolve_headless(config, headless_override: bool = None) -> bool:
     return config.get('scraping.headless', True)
 
 
+ISBN10_RE = re.compile(r'^\d{9}[\dX]$')
+
+
+def is_kindle_asin(asin: str) -> bool:
+    """
+    False for ISBN-10 ASINs, which are print editions.
+
+    "Also bought" carousels mix in paperbacks; their product pages have no
+    Kindle price (only a $0.00 Kindle Unlimited swatch), so they are never deals.
+    """
+    return not ISBN10_RE.match(asin)
+
+
 def scrape_recommendations(page, asin: str, domain: str = 'amazon.com',
                            scraper=None) -> List[str]:
     """
@@ -103,7 +116,7 @@ def scrape_recommendations(page, asin: str, domain: str = 'amazon.com',
             if scraper:
                 scraper.mark_session_invalid()
             return []
-        if page.locator('form[action*="captcha"]').count() > 0:
+        if page.locator('form[action*="captcha" i]').count() > 0:
             logger.error(f"Hit CAPTCHA scraping recommendations for {asin}")
             if scraper:
                 scraper.mark_session_invalid()
@@ -131,7 +144,7 @@ def scrape_recommendations(page, asin: str, domain: str = 'amazon.com',
                             match = re.search(r'/dp/([A-Z0-9]{10})', href)
                             if match:
                                 rec_asin = match.group(1)
-                                if rec_asin != asin:  # Don't recommend itself
+                                if rec_asin != asin and is_kindle_asin(rec_asin):
                                     recommendations.append(rec_asin)
                     except Exception as e:
                         logger.debug(f"Error extracting ASIN from link: {e}")

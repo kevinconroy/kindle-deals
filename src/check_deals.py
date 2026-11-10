@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import argparse
+import html as html_lib
 import logging
 import asyncio
 import sys
@@ -7,8 +8,7 @@ import os
 import re
 import time
 from datetime import datetime, timedelta
-from typing import List, Dict, Any, Optional
-from urllib.parse import quote
+from typing import List, Dict, Any, Optional, Tuple
 
 from config import Config
 from database import Database
@@ -17,6 +17,7 @@ from deal_logic import should_notify, is_deal, rank_deals_for_email
 from similarity_matcher import SimilarityMatcher
 from email_notifier import EmailNotifier
 import purchaser
+from price_parser import extract_kindle_prices
 
 logging.basicConfig(
     level=logging.INFO,
@@ -71,14 +72,176 @@ def calculate_savings_percent(current_price: float, list_price: float) -> int:
     return int(round(savings))
 
 
+# Kindle-edition price elements only. Generic selectors (#price, #corePrice,
+# #rightCol, the selected format swatch) give the paperback price on print
+# product pages, and page-wide ones match carousel prices.
+KINDLE_PRICE_SELECTORS = [
+    '#kindle-price',
+    '#tmm-grid-swatch-KINDLE .a-color-price',
+    '.kindle-price .a-color-price',
+    '.ebook-price-value',
+]
+
+
+# Amazon bot checks: the "Click the button below to continue shopping"
+# interstitial (form posting to /errors_page/validateCaptcha) and the
+# "I am human" checkbox page (redirect to /checkpoint/continue). These need a
+# human; the scrapers skip the page and say so rather than scraping junk.
+BOT_CHECK_SELECTORS = ['form[action*="captcha" i]', 'iframe[src*="/checkpoint/"]']
+
+
+def is_bot_check(page) -> bool:
+    """True if Amazon served a human-verification page instead of content."""
+    if '/checkpoint/' in (getattr(page, 'url', None) or ''):
+        return True
+    return any(page.locator(sel).count() > 0 for sel in BOT_CHECK_SELECTORS)
+
+
+async def _async_is_bot_check(page) -> bool:
+    """Async is_bot_check."""
+    if '/checkpoint/' in (page.url or ''):
+        return True
+    for sel in BOT_CHECK_SELECTORS:
+        if await page.locator(sel).count() > 0:
+            return True
+    return False
+
+
+# Amazon serves /error/500 ("Sorry! Something went wrong!") when it throttles a
+# session. That is not "no price": the book must be retried, not recorded as checked.
+# After this many in a row a phase stops instead of hammering a throttled site.
+MAX_CONSECUTIVE_ERRORS = 5
+TRANSIENT_ERROR = {'transient_error': True}
+
+
+def is_error_page(page) -> bool:
+    """True if Amazon redirected to its generic error page (throttling)."""
+    return '/error/' in (getattr(page, 'url', None) or '')
+
+
+# Bot checks hit during this run: {'where', 'url', 'resolved'}. Reset per run;
+# unresolved ones trigger an alert email (see needs_bot_check_alert).
+BOT_CHECKS: List[Dict[str, Any]] = []
+
+# Alert when this many product pages stay blocked in one run. One or two are
+# normal (the soft interstitial often greets the first request of a run).
+PRODUCT_BLOCK_ALERT_THRESHOLD = 5
+
+
+def wait_for_human(page, timeout_seconds: int, poll_seconds: int = 3) -> bool:
+    """
+    Poll until the person at the browser clears the bot check, or time out.
+
+    Like sync_library.wait_for_library: watches the page rather than blocking
+    on a keypress, so it also works when not attached to a terminal.
+    """
+    waited = 0
+    while is_bot_check(page):
+        if waited >= timeout_seconds:
+            return False
+        page.wait_for_timeout(poll_seconds * 1000)
+        waited += poll_seconds
+    return True
+
+
+def handle_bot_check(page, where: str, url: str, wait_seconds: int = 0) -> bool:
+    """
+    Return True if the page is usable, waiting for a human if allowed.
+
+    With wait_seconds > 0 (a visible browser), print a prompt and wait for the
+    person to complete the check, then reload `url`. The check itself is never
+    automated. Every check is recorded in BOT_CHECKS for the end-of-run alert.
+    """
+    if not is_bot_check(page):
+        return True
+
+    if wait_seconds > 0:
+        print("\n" + "=" * 70)
+        print(f"  Amazon wants a human check ({where}).")
+        print("  Complete it in the browser window; the run continues on its own.")
+        print("=" * 70)
+        logger.warning(f"Waiting up to {wait_seconds}s for a human to clear the bot check ({where})")
+        if wait_for_human(page, wait_seconds):
+            page.goto(url, wait_until='domcontentloaded', timeout=30000)
+            page.wait_for_timeout(2000)
+            if not is_bot_check(page):
+                logger.info(f"Bot check cleared ({where}), continuing")
+                BOT_CHECKS.append({'where': where, 'url': url, 'resolved': True})
+                return True
+
+    BOT_CHECKS.append({'where': where, 'url': url, 'resolved': False})
+    logger.error(f"Amazon human-verification page blocked {where} - skipping")
+    return False
+
+
+def needs_bot_check_alert(events: List[Dict[str, Any]]) -> bool:
+    """True if the run ended with bot checks worth emailing about."""
+    unresolved = [e for e in events if not e['resolved']]
+    if any(e['where'] == 'daily deals' for e in unresolved):
+        return True
+    return len(unresolved) >= PRODUCT_BLOCK_ALERT_THRESHOLD
+
+
+def send_bot_check_alert(config: Config, events: List[Dict[str, Any]],
+                         dry_run: bool = False) -> None:
+    """Email the user that Amazon's human check blocked part of the run."""
+    unresolved = [e for e in events if not e['resolved']]
+    lines = "".join(f"<li>{html_lib.escape(e['where'])}: <a href=\"{html_lib.escape(e['url'])}\">"
+                    f"{html_lib.escape(e['url'])}</a></li>" for e in unresolved[:20])
+    html = (
+        "<html><body style=\"font-family: sans-serif\">"
+        "<h2>Kindle Deals: Amazon asked for a human check</h2>"
+        f"<p>{len(unresolved)} page(s) were blocked by Amazon's human-verification check "
+        "and were skipped this run:</p>"
+        f"<ul>{lines}</ul>"
+        "<p>To clear it, open one of these links in a browser signed in to the same Amazon "
+        "account and complete the check, or run <code>./check_all_deals.sh --skip-sync</code> "
+        "while you are at the computer &mdash; it will pause and wait for you to click.</p>"
+        "</body></html>"
+    )
+    if dry_run:
+        logger.info(f"DRY RUN: would send bot-check alert for {len(unresolved)} blocked page(s)")
+        return
+    notifier = EmailNotifier(
+        smtp_server=config.get('email.smtp_server'),
+        smtp_port=config.get('email.smtp_port'),
+        from_address=config.get('email.from_address'),
+        password=config.get_email_password()
+    )
+    notifier.send_email(config.get('email.to_address'),
+                        "Kindle Deals: Amazon needs a human check", html)
+    logger.info("Sent bot-check alert email")
+
+
+def _inner_text(page, selector: str) -> str:
+    """Inner text of the first match, or '' if absent."""
+    try:
+        elem = page.locator(selector).first
+        return elem.inner_text().strip() if elem.count() > 0 else ''
+    except Exception:
+        return ''
+
+
+async def _async_inner_text(page, selector: str) -> str:
+    """Async inner text of the first match, or '' if absent."""
+    try:
+        elem = page.locator(selector).first
+        return (await elem.inner_text()).strip() if await elem.count() > 0 else ''
+    except Exception:
+        return ''
+
+
 def scrape_book_info(page, asin: str, domain: str = 'amazon.com',
-                     scraper=None) -> Optional[Dict[str, Any]]:
+                     scraper=None, bot_wait: int = 0) -> Optional[Dict[str, Any]]:
     """Scrape book information from Amazon product page"""
     try:
         # Navigate to product page
         url = f"https://www.{domain}/dp/{asin}"
         logger.debug(f"Navigating to {url}")
         page.goto(url, wait_until='domcontentloaded', timeout=15000)
+        if is_error_page(page):
+            logger.warning(f"Amazon error page for {asin} (throttled?) - will retry next run")
+            return dict(TRANSIENT_ERROR)
 
         # Check if we hit a CAPTCHA or login page
         if page.locator('input[name="email"]').count() > 0:
@@ -87,8 +250,7 @@ def scrape_book_info(page, asin: str, domain: str = 'amazon.com',
                 scraper.mark_session_invalid()
             return None
 
-        if page.locator('form[action*="captcha"]').count() > 0:
-            logger.error(f"Hit CAPTCHA for {asin} - may need to slow down")
+        if not handle_bot_check(page, f"product {asin}", url, bot_wait):
             if scraper:
                 scraper.mark_session_invalid()
             return None
@@ -188,74 +350,15 @@ def scrape_book_info(page, asin: str, domain: str = 'amazon.com',
         if not cover_url:
             logger.debug(f"Could not find cover for {asin}")
 
-        # Extract Kindle price (buy price, not Kindle Unlimited)
-        current_price = None
-        try:
-            # First check for "or $X.XX to buy" (Kindle Unlimited books show $0.00 + buy price)
-            try:
-                ku_buy = page.locator('.kindleExtraMessage').first
-                if ku_buy.count() > 0:
-                    ku_text = ku_buy.inner_text().strip()
-                    match = re.search(r'\$(\d+\.\d{2})\s+to buy', ku_text)
-                    if match:
-                        current_price = float(match.group(1))
-                        logger.debug(f"Found buy price (KU book): ${current_price}")
-            except Exception:
-                pass
-
-            # Fall back to standard price selectors. ORDER MATTERS: prefer
-            # Kindle-specific and buy-box-scoped selectors. Page-wide generic
-            # selectors (e.g. '.a-price .a-offscreen') are intentionally NOT used
-            # because they match prices from carousels/related products and have
-            # caused wrong (low) prices -> false deals and bad purchases.
-            if current_price is None:
-                price_selectors = [
-                    '#kindle-price',
-                    '#tmm-grid-swatch-KINDLE .a-color-price',
-                    '.swatchElement.selected .a-color-price',
-                    '.kindle-price .a-color-price',
-                    '.ebook-price-value',
-                    '#price',
-                    '#corePrice_feature_div .a-price .a-offscreen',
-                    '#buybox .a-price .a-offscreen',
-                    '#rightCol .a-price .a-offscreen',
-                ]
-                for selector in price_selectors:
-                    try:
-                        price_elem = page.locator(selector).first
-                        if price_elem.count() > 0:
-                            price_text = price_elem.inner_text().strip()
-                            match = re.search(r'\$?(\d+\.\d{2})', price_text)
-                            if match:
-                                current_price = float(match.group(1))
-                                logger.debug(f"Found current price: ${current_price} using {selector}")
-                                break
-                    except Exception:
-                        continue
-
-            if not current_price:
-                logger.debug(f"Could not find current price for {asin}")
-        except Exception as e:
-            logger.debug(f"Error extracting current price: {e}")
-            pass
-
-        # Extract list price (original price)
-        list_price = None
-        try:
-            list_price_elem = page.locator('.a-text-price .a-offscreen').first
-            if list_price_elem.count() > 0:
-                price_text = list_price_elem.inner_text().strip()
-                match = re.search(r'\$?(\d+\.\d{2})', price_text)
-                if match:
-                    list_price = float(match.group(1))
-                    logger.debug(f"Found list price: ${list_price}")
-        except Exception as e:
-            logger.debug(f"Error extracting list price: {e}")
-            pass
-
-        # If no list price, use current price
-        if not list_price and current_price:
-            list_price = current_price
+        # Extract Kindle buy price and list price (see price_parser for why the
+        # buy box labels, not page-wide price selectors, are authoritative)
+        current_price, list_price = extract_kindle_prices(
+            _inner_text(page, '#buybox'),
+            _inner_text(page, '.kindleExtraMessage'),
+            [_inner_text(page, sel) for sel in KINDLE_PRICE_SELECTORS],
+        )
+        if current_price is None:
+            logger.debug(f"No Kindle buy price found for {asin}")
 
         return {
             'title': title,
@@ -271,11 +374,14 @@ def scrape_book_info(page, asin: str, domain: str = 'amazon.com',
 
 
 def scrape_book_title_author(page, asin: str, domain: str = 'amazon.com',
-                             scraper=None) -> Optional[Dict[str, Any]]:
+                             scraper=None, bot_wait: int = 0) -> Optional[Dict[str, Any]]:
     """Lightweight scrape: only fetch title and author for Phase 2 match-gate filtering."""
     try:
         url = f"https://www.{domain}/dp/{asin}"
         page.goto(url, wait_until='domcontentloaded', timeout=15000)
+        if is_error_page(page):
+            logger.warning(f"Amazon error page for {asin} (throttled?) - will retry next run")
+            return dict(TRANSIENT_ERROR)
 
         # Check for session issues
         if page.locator('input[name="email"]').count() > 0:
@@ -283,8 +389,7 @@ def scrape_book_title_author(page, asin: str, domain: str = 'amazon.com',
             if scraper:
                 scraper.mark_session_invalid()
             return None
-        if page.locator('form[action*="captcha"]').count() > 0:
-            logger.error(f"Hit CAPTCHA for {asin}")
+        if not handle_bot_check(page, f"product {asin}", url, bot_wait):
             if scraper:
                 scraper.mark_session_invalid()
             return None
@@ -315,7 +420,7 @@ def scrape_book_title_author(page, asin: str, domain: str = 'amazon.com',
         return None
 
 
-def scrape_daily_deals(page, domain: str = 'amazon.com') -> List[str]:
+def scrape_daily_deals(page, domain: str = 'amazon.com', bot_wait: int = 0) -> List[str]:
     """Scrape ASINs from Amazon's daily Kindle deals page."""
     deals_url = f"https://www.{domain}/amz-books/book-deals?filters=v1%3AFORMAT%5Bkindle_edition%5D"
 
@@ -327,12 +432,16 @@ def scrape_daily_deals(page, domain: str = 'amazon.com') -> List[str]:
         logger.error(f"Failed to load daily deals page: {e}")
         return []
 
+    if is_error_page(page):
+        logger.warning("Daily deals page returned Amazon's error page (throttled?) - "
+                       "Phase 2 skipped this run")
+        return []
+
     # Check for session expiry or CAPTCHA
     if page.locator('input[name="email"]').count() > 0:
         logger.error("Hit login page on daily deals — session expired")
         return []
-    if page.locator('form[action*="captcha"]').count() > 0:
-        logger.error("Hit CAPTCHA on daily deals page")
+    if not handle_bot_check(page, 'daily deals', deals_url, bot_wait):
         return []
 
     asins = []
@@ -344,8 +453,8 @@ def scrape_daily_deals(page, domain: str = 'amazon.com') -> List[str]:
         for link in links:
             try:
                 href = link.get_attribute('href')
-                if not href:
-                    continue
+                if not href or 'ref_=footer' in href or 'plattr=' in href:
+                    continue  # site footer ads (Amazon card, etc.), not deals
                 match = re.search(r'/dp/([A-Z0-9]{10})', href)
                 if match:
                     asins.append(match.group(1))
@@ -374,17 +483,39 @@ def scrape_daily_deals(page, domain: str = 'amazon.com') -> List[str]:
         # The page loaded without login/CAPTCHA yet yielded nothing — that is a
         # broken scraper, not a day with no deals. Make it loud in the log.
         logger.warning(
-            "Deals page yielded 0 ASINs — markup likely changed, Phase 2 is not working"
+            "Deals page yielded 0 ASINs — the deal grid did not load (Amazon throttling "
+            "this session) or the markup changed; Phase 2 found nothing this run"
         )
     else:
         logger.info(f"Found {len(unique_asins)} unique deal ASINs")
     return unique_asins
 
 
+def assign_deal_sections(tracked: List[Dict[str, Any]], daily: List[Dict[str, Any]],
+                         recommended: List[Dict[str, Any]]
+                         ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """
+    Split deals into the email's Tracked and Recommended sections.
+
+    Tracked is only the user's own samples (Phase 1). Daily deals (Phase 2) are
+    matched by author, series or "also bought", so they are recommendations,
+    alongside Phase 3. Each ASIN appears once: a book already in Tracked is
+    dropped from Recommended, and daily deals win over Phase 3 duplicates.
+    """
+    seen = {d['asin'] for d in tracked}
+    merged = []
+    for deal in daily + recommended:
+        if deal['asin'] not in seen:
+            seen.add(deal['asin'])
+            merged.append(deal)
+    return tracked, merged
+
+
 def check_daily_deals_phase(page, db: Database, check_delay: int, dry_run: bool = False,
                             domain: str = 'amazon.com', scraper=None,
                             force: bool = False,
-                            cooldown_days: int = None) -> List[Dict[str, Any]]:
+                            cooldown_days: int = None,
+                            bot_wait: int = 0) -> List[Dict[str, Any]]:
     """
     Check today's daily deals for matches against user's interests.
 
@@ -400,7 +531,8 @@ def check_daily_deals_phase(page, db: Database, check_delay: int, dry_run: bool 
                 f"{len(matcher.recommended_asins)} recommendations")
 
     deals_found = []
-    deal_asins = scrape_daily_deals(page, domain=domain)
+    deal_asins = scrape_daily_deals(page, domain=domain, bot_wait=bot_wait)
+    consecutive_errors = 0
     logger.info(f"Checking {len(deal_asins)} daily deals for matches...")
 
     # Bulk fetch already-checked ASINs for today (unless force mode)
@@ -426,8 +558,18 @@ def check_daily_deals_phase(page, db: Database, check_delay: int, dry_run: bool 
             continue
 
         # Step 1: Lightweight scrape for match check only (avoids full scrape for non-matches)
-        light_info = scrape_book_title_author(page, asin, domain=domain, scraper=scraper)
+        light_info = scrape_book_title_author(page, asin, domain=domain, scraper=scraper,
+                                              bot_wait=bot_wait)
         time.sleep(check_delay / 1000)  # Delay after every page load to avoid rate limiting
+
+        if light_info and light_info.get('transient_error'):
+            consecutive_errors += 1
+            if consecutive_errors >= MAX_CONSECUTIVE_ERRORS:
+                logger.warning(f"{consecutive_errors} Amazon error pages in a row - "
+                               "stopping daily deals; unchecked deals are retried next run")
+                break
+            continue  # not recorded, so it is retried
+        consecutive_errors = 0
 
         if not light_info or not light_info.get('title'):
             logger.warning(f"Could not scrape title/author for {asin}")
@@ -451,8 +593,12 @@ def check_daily_deals_phase(page, db: Database, check_delay: int, dry_run: bool 
             continue
 
         # Step 3: Only full-scrape books that actually matched
-        book_info = scrape_book_info(page, asin, domain=domain, scraper=scraper)
+        book_info = scrape_book_info(page, asin, domain=domain, scraper=scraper,
+                                     bot_wait=bot_wait)
         time.sleep(check_delay / 1000)  # Delay after every full scrape
+
+        if book_info and book_info.get('transient_error'):
+            continue  # not recorded, so it is retried
 
         if not book_info or book_info.get('already_owned'):
             if not dry_run:
@@ -532,13 +678,15 @@ async def _async_scrape_book_info(page, asin: str, domain: str = 'amazon.com') -
         url = f"https://www.{domain}/dp/{asin}"
         logger.debug(f"Navigating to {url}")
         await page.goto(url, wait_until='domcontentloaded', timeout=15000)
+        if is_error_page(page):
+            return dict(TRANSIENT_ERROR)
 
         # Check for CAPTCHA or login
         if await page.locator('input[name="email"]').count() > 0:
             logger.error(f"Hit login page for {asin} - session may have expired")
             return {'session_invalid': True}
-        if await page.locator('form[action*="captcha"]').count() > 0:
-            logger.error(f"Hit CAPTCHA for {asin} - may need to slow down")
+        if await _async_is_bot_check(page):
+            logger.error(f"Hit Amazon human-verification page for {asin} - skipping")
             return {'session_invalid': True}
 
         # Check if already owned
@@ -594,51 +742,12 @@ async def _async_scrape_book_info(page, asin: str, domain: str = 'amazon.com') -
             except Exception:
                 continue
 
-        # Extract price
-        current_price = None
-        try:
-            ku_buy = page.locator('.kindleExtraMessage').first
-            if await ku_buy.count() > 0:
-                ku_text = (await ku_buy.inner_text()).strip()
-                match = re.search(r'\$(\d+\.\d{2})\s+to buy', ku_text)
-                if match:
-                    current_price = float(match.group(1))
-        except Exception:
-            pass
-
-        if current_price is None:
-            # Kindle-specific / buy-box-scoped selectors only — NOT page-wide
-            # generic price selectors (they match carousel/related-product prices).
-            for selector in ['#kindle-price', '#tmm-grid-swatch-KINDLE .a-color-price',
-                             '.swatchElement.selected .a-color-price',
-                             '.kindle-price .a-color-price', '.ebook-price-value', '#price',
-                             '#corePrice_feature_div .a-price .a-offscreen',
-                             '#buybox .a-price .a-offscreen', '#rightCol .a-price .a-offscreen']:
-                try:
-                    elem = page.locator(selector).first
-                    if await elem.count() > 0:
-                        price_text = (await elem.inner_text()).strip()
-                        match = re.search(r'\$?(\d+\.\d{2})', price_text)
-                        if match:
-                            current_price = float(match.group(1))
-                            break
-                except Exception:
-                    continue
-
-        # Extract list price
-        list_price = None
-        try:
-            elem = page.locator('.a-text-price .a-offscreen').first
-            if await elem.count() > 0:
-                price_text = (await elem.inner_text()).strip()
-                match = re.search(r'\$?(\d+\.\d{2})', price_text)
-                if match:
-                    list_price = float(match.group(1))
-        except Exception:
-            pass
-
-        if not list_price and current_price:
-            list_price = current_price
+        # Extract Kindle buy price and list price (shared with scrape_book_info)
+        current_price, list_price = extract_kindle_prices(
+            await _async_inner_text(page, '#buybox'),
+            await _async_inner_text(page, '.kindleExtraMessage'),
+            [await _async_inner_text(page, sel) for sel in KINDLE_PRICE_SELECTORS],
+        )
 
         return {'title': title, 'author': author, 'cover_url': cover_url,
                 'current_price': current_price, 'list_price': list_price}
@@ -673,13 +782,21 @@ async def _async_scrape_recommendations(session_path: str, headless: bool,
         # page creation/teardown overhead that causes CPU spikes
         page_pool: asyncio.Queue = asyncio.Queue()
 
+        consecutive_errors = 0
+
         async def scrape_one(asin: str):
-            nonlocal checked_count
+            nonlocal checked_count, consecutive_errors
+            if consecutive_errors >= MAX_CONSECUTIVE_ERRORS * 2:
+                return (asin, dict(TRANSIENT_ERROR))  # throttled: don't keep hitting Amazon
             page = await page_pool.get()
             result = None
             try:
                 logger.debug(f"Scraping recommendation: {asin}")
                 result = await _async_scrape_book_info(page, asin, domain=domain)
+                if result and result.get('transient_error'):
+                    consecutive_errors += 1
+                else:
+                    consecutive_errors = 0
                 checked_count += 1
                 if checked_count % 10 == 0:
                     logger.info(f"Progress: {checked_count}/{len(rec_asins)} recommendations checked")
@@ -771,6 +888,7 @@ def check_recommendations_phase(session_path: str, headless: bool, page_timeout:
     # Process results with DB operations (synchronous)
     deals_found = []
     error_count = 0
+    transient_count = 0
 
     # Reconnect after potentially long async scraping session
     db.ping_reconnect()
@@ -792,6 +910,10 @@ def check_recommendations_phase(session_path: str, headless: bool, page_timeout:
         if book_info.get('session_invalid'):
             logger.warning(f"Session invalid during recommendation check for {asin} — skipping (will retry tomorrow)")
             continue
+
+        if book_info.get('transient_error'):
+            transient_count += 1
+            continue  # Amazon error page: not recorded, so it is retried next run
 
         if book_info.get('already_owned'):
             if not dry_run:
@@ -850,7 +972,11 @@ def check_recommendations_phase(session_path: str, headless: bool, page_timeout:
                 # add_notification happens post-email (see check_deals)
                 db.add_deal_check(asin, was_deal=True, notified=notified_flag)
 
-    logger.info(f"Recommendation check complete: {len(scrape_results)} checked, {error_count} errors, {len(deals_found)} deals found")
+    logger.info(f"Recommendation check complete: {len(scrape_results)} checked, {error_count} errors, "
+                f"{transient_count} Amazon error pages (retried next run), {len(deals_found)} deals found")
+    if transient_count > len(scrape_results) // 2:
+        logger.warning("Most recommendation pages returned Amazon's error page - Amazon is "
+                       "likely throttling this session")
     return deals_found
 
 
@@ -897,7 +1023,14 @@ def check_deals(config: Config, db: Database, target_asin: str = None, force: bo
     logger.info(f"Deal day: {deal_day.date()} (deals reset at 3 AM Eastern)")
 
     tracked_deals = []
+    daily_deals = []
     recommended_deals = []
+
+    # A visible browser can wait for a person to clear Amazon's human check;
+    # a headless one cannot, so it records the block for the alert instead.
+    BOT_CHECKS.clear()
+    bot_wait_config = config.get('scraping.bot_check_wait_seconds', 300) or 0
+    bot_wait = 0 if headless else bot_wait_config
 
     db.ping_reconnect()
     with AmazonScraper(session_path, headless, page_timeout) as scraper:
@@ -956,6 +1089,7 @@ def check_deals(config: Config, db: Database, target_asin: str = None, force: bo
                 bulk_last_notifs = db.get_bulk_last_notifications(candidate_asins)
                 bulk_last_notif_dates = db.get_bulk_last_notification_dates(candidate_asins)
 
+                consecutive_errors = 0
                 for book in books:
                     asin = book['asin']
                     title = book['title'] or asin
@@ -964,11 +1098,21 @@ def check_deals(config: Config, db: Database, target_asin: str = None, force: bo
 
                     try:
                         # Scrape book information
-                        book_info = scrape_book_info(page, asin, domain=amazon_domain, scraper=scraper)
+                        book_info = scrape_book_info(page, asin, domain=amazon_domain, scraper=scraper,
+                                                     bot_wait=bot_wait)
 
                         if not book_info:
                             logger.warning(f"Could not scrape info for {asin}")
                             continue
+
+                        if book_info.get('transient_error'):
+                            consecutive_errors += 1
+                            if consecutive_errors >= MAX_CONSECUTIVE_ERRORS:
+                                logger.warning(f"{consecutive_errors} Amazon error pages in a row - "
+                                               "stopping sample checks; the rest are retried next run")
+                                break
+                            continue
+                        consecutive_errors = 0
 
                         # Check if book is already owned
                         if book_info.get('already_owned'):
@@ -1106,11 +1250,35 @@ def check_deals(config: Config, db: Database, target_asin: str = None, force: bo
                 daily_deals = check_daily_deals_phase(page, db, check_delay, dry_run,
                                                       domain=amazon_domain, scraper=scraper,
                                                       force=force,
-                                                      cooldown_days=cooldown_days)
-                tracked_deals.extend(daily_deals)
+                                                      cooldown_days=cooldown_days,
+                                                      bot_wait=bot_wait)
 
         finally:
             page.close()
+
+    # The deals page is the one most often stuck behind the human check. If the
+    # headless run was blocked, retry Phase 2 in a visible browser and wait for
+    # someone to complete the check (a cron job without GUI access just fails here).
+    blocked = [e for e in BOT_CHECKS if e['where'] == 'daily deals' and not e['resolved']]
+    if blocked and headless and bot_wait_config and not skip_daily and not target_asin:
+        logger.info("Retrying daily deals in a visible browser so the human check can be completed...")
+        before = len(BOT_CHECKS)
+        try:
+            with AmazonScraper(session_path, False, page_timeout) as headed:
+                headed_page = headed.new_page()
+                try:
+                    daily_deals = check_daily_deals_phase(
+                        headed_page, db, check_delay, dry_run, domain=amazon_domain,
+                        scraper=headed, force=force, cooldown_days=cooldown_days,
+                        bot_wait=bot_wait_config)
+                finally:
+                    headed_page.close()
+            if not any(e['where'] == 'daily deals' and not e['resolved']
+                       for e in BOT_CHECKS[before:]):
+                for e in blocked:
+                    e['resolved'] = True
+        except Exception as e:
+            logger.error(f"Could not retry daily deals in a visible browser: {e}")
 
     # Phase 3: Check recommended book prices (uses its own async Playwright instance)
     if not skip_recommendations and not target_asin:
@@ -1119,6 +1287,9 @@ def check_deals(config: Config, db: Database, target_asin: str = None, force: bo
             session_path, headless, page_timeout, db, check_delay, concurrency, dry_run,
             domain=amazon_domain, cooldown_days=cooldown_days, force=force
         )
+
+    tracked_deals, recommended_deals = assign_deal_sections(
+        tracked_deals, daily_deals, recommended_deals)
 
     # Cap how many deals go in one email. Enabling the re-notification cooldown
     # surfaces a large backlog of long-suppressed deals at once; sending the best
@@ -1181,22 +1352,17 @@ def check_deals(config: Config, db: Database, target_asin: str = None, force: bo
     if purchased_asins:
         logger.info(f"Marked {len(purchased_asins)} auto-purchased book(s) as owned/untracked")
 
-    # Report samples that have owned copies (eligible for cleanup)
-    cleanup_books = db.get_samples_with_owned_copies()
-    if cleanup_books:
-        logger.info(f"\n{'='*60}")
-        logger.info(f"SAMPLE CLEANUP: {len(cleanup_books)} book(s) are owned but still have a sample in your library.")
-        logger.info("Delete the redundant sample at these URLs:")
-        for book in cleanup_books:
-            title = book.get('title')
-            if title:
-                encoded_title = quote(title, safe=':')
-                url = f"https://www.{amazon_domain}/hz/mycd/digital-console/contentlist/booksAll/dateDsc/{encoded_title}"
-            else:
-                url = f"https://www.{amazon_domain}/hz/mycd/digital-console/contentlist/booksAll/dateDsc"
-            display = title or book['asin']
-            logger.info(f"  {display}: {url}")
-        logger.info(f"{'='*60}\n")
+    if needs_bot_check_alert(BOT_CHECKS):
+        try:
+            send_bot_check_alert(config, BOT_CHECKS, dry_run)
+        except Exception as e:
+            logger.error(f"Failed to send bot-check alert: {e}")
+
+    # Samples of owned books are deleted by the cleanup step in check_all_deals.sh
+    cleanup_count = len(db.get_sample_cleanup_candidates())
+    if cleanup_count:
+        logger.info(f"{cleanup_count} sample(s) of owned books can be deleted: "
+                    "python src/cleanup_samples.py --delete")
 
 
 def send_notification_for_recent_deals(config: Config, db: Database, hours: int = 24):

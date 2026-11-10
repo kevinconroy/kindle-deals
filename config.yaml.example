@@ -41,6 +41,7 @@ scraping:
   element_timeout: 10000
   check_delay: 2000
   action_delay: 500
+  bot_check_wait_seconds: 300        # visible browser: wait this long for you to complete Amazon's human check (0 = skip)
 
 sync:
   headless: false                    # run the sync with a visible browser; the digital console refuses headless far more often
