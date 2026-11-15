@@ -237,6 +237,13 @@ The application consists of these main modules:
      which give the paperback price on print pages.
    - A $0.00 price is only accepted when the buy box literally says "Kindle Price: $0.00";
      otherwise there is no price and the book is skipped.
+   - Since ~2026-11-11 Amazon's buy box has no "Kindle Price:" label (both headed and headless).
+     The price is in `#buybox .apex-pricetopay-accessibility-label` ("$9.00 with 50 percent
+     savings", `PRICE_TO_PAY_SELECTOR`). Print pages use the same markup, so it is trusted only
+     when the buy box is a Kindle one (`is_kindle_buybox()`: the "Kindle's Store Terms" license
+     notice). The redesign made every price check fail and runs silently reported "No deals found"
+     for five days; now, when ≥50% of ≥10 tracked books have no price, check_deals logs an ERROR
+     and emails a "price checks are failing" alert (`needs_price_failure_alert()`).
    - Bot checks: `is_bot_check()` in check_deals detects Amazon's "Click the button below to
      continue shopping" interstitial (form posting to `/errors_page/validateCaptcha`, matched
      case-insensitively) and the "I am human" checkbox page (redirect to `/checkpoint/continue`).

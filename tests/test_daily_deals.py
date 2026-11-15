@@ -390,3 +390,19 @@ def test_scrape_daily_deals_reports_amazon_error_page(caplog):
         assert check_deals.scrape_daily_deals(page) == []
 
     assert any('error page' in r.getMessage().lower() for r in caplog.records)
+
+
+def test_price_failure_alert_threshold():
+    # Most tracked books unpriced -> the scraper no longer matches Amazon's layout.
+    assert check_deals.needs_price_failure_alert(priced=0, unpriced=141)
+    assert check_deals.needs_price_failure_alert(priced=5, unpriced=5)
+    assert not check_deals.needs_price_failure_alert(priced=130, unpriced=11)
+    assert not check_deals.needs_price_failure_alert(priced=0, unpriced=9)  # too few to judge
+    assert not check_deals.needs_price_failure_alert(priced=0, unpriced=0)
+
+
+def test_price_failure_alert_dry_run_sends_nothing(monkeypatch):
+    sent = []
+    monkeypatch.setattr(check_deals, 'EmailNotifier', lambda **kw: sent.append(kw))
+    check_deals.send_price_failure_alert(None, 0, 20, ['https://www.amazon.com/dp/B0X'], dry_run=True)
+    assert sent == []

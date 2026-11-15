@@ -76,3 +76,47 @@ def test_selector_fallback_when_buybox_has_no_kindle_price():
 
 def test_list_price_below_current_is_ignored():
     assert extract_kindle_prices('Digital List Price: $2.00\nKindle Price: $4.99') == (4.99, 4.99)
+
+
+# Amazon's buy-box layout since 2026-11: no "Kindle Price:" label. The price is in
+# the ".apex-pricetopay-accessibility-label" element (captured live 2026-11-15).
+APEX_DIGITAL_LIST = (
+    "$9.00 with 50 percent savings\n-50% \n$9\n.\n00\nDigital List Price: $18.00\n"
+    "Digital List Price: \n$18.00\n$18.00 \nYou Earn:27 pts Details\nBuy now with 1-Click\n"
+    "By placing an order, you're purchasing a content license & agreeing to Kindle's "
+    "Store Terms of Use.\nSold by Amazon.com Services LLC.\n"
+    "Add the Audible audiobook for $5.46 $29.72"
+)
+
+APEX_KU = (
+    "Millions of stories to read or listen to, instantly, on any device. Learn more\n"
+    "Join Now\nOR\n$3.99 with 73 percent savings\n-73% \n$3\n.\n99\nPrint List Price: $14.94\n"
+    "Print List Price: \n$14.94\n$14.94 \nYou Earn:12 pts Details\nBuy now with 1-Click\n"
+    "By placing an order, you're purchasing a content license & agreeing to Kindle's "
+    "Store Terms of Use."
+)
+
+# A paperback page uses the same apex markup but is not a Kindle buy box.
+APEX_PRINT = (
+    "$12.01 with 37 percent savings\n-37%\n$12\n.\n01\nList Price: $18.95\n"
+    "You Earn: 13 pts  Learn more\nFREE delivery Today\nIn Stock\nQuantity:\n1\n"
+)
+
+
+def test_apex_layout_kindle_price():
+    assert extract_kindle_prices(APEX_DIGITAL_LIST,
+                                 price_to_pay_text='$9.00 with 50 percent savings') == (9.00, 18.00)
+
+
+def test_apex_layout_ku_book_ignores_print_list_price():
+    assert extract_kindle_prices(APEX_KU,
+                                 price_to_pay_text='$3.99 with 73 percent savings') == (3.99, 3.99)
+
+
+def test_apex_layout_print_page_is_not_a_kindle_price():
+    assert extract_kindle_prices(APEX_PRINT,
+                                 price_to_pay_text='$12.01 with 37 percent savings') == (None, None)
+
+
+def test_apex_layout_zero_price_to_pay_is_rejected():
+    assert extract_kindle_prices(APEX_DIGITAL_LIST, price_to_pay_text='$0.00') == (None, None)

@@ -22,6 +22,14 @@ _PRICE = r'\$\s?(\d{1,3}(?:,\d{3})*\.\d{2})'
 _KINDLE_PRICE_RE = re.compile(r'Kindle Price:\s*' + _PRICE)
 _LIST_PRICE_RE = re.compile(r'Digital List Price:\s*' + _PRICE)
 _KU_BUY_RE = re.compile(_PRICE + r'\s+to buy')
+# Only a Kindle buy box carries the content-license notice; print buy boxes
+# use the same "apex" price markup, so this is what makes price-to-pay safe.
+_KINDLE_BUYBOX_RE = re.compile(r"Kindle'?s? Store Terms", re.IGNORECASE)
+
+
+def is_kindle_buybox(buybox_text: Optional[str]) -> bool:
+    """True when the buy box is selling a Kindle edition (not print)."""
+    return bool(_KINDLE_BUYBOX_RE.search(buybox_text or ''))
 
 
 def parse_price(text: Optional[str]) -> Optional[float]:
@@ -33,7 +41,8 @@ def parse_price(text: Optional[str]) -> Optional[float]:
 
 
 def extract_kindle_prices(buybox_text: Optional[str], ku_extra_text: Optional[str] = None,
-                          selector_texts: Iterable[Optional[str]] = ()
+                          selector_texts: Iterable[Optional[str]] = (),
+                          price_to_pay_text: Optional[str] = None
                           ) -> Tuple[Optional[float], Optional[float]]:
     """
     Work out the Kindle buy price and list price.
@@ -43,6 +52,9 @@ def extract_kindle_prices(buybox_text: Optional[str], ku_extra_text: Optional[st
         ku_extra_text: inner text of .kindleExtraMessage ("... or $X.XX to buy")
         selector_texts: texts of Kindle price elements, most specific first,
             used only when the buy box has no "Kindle Price:" label
+        price_to_pay_text: the buy box's "apex" price-to-pay label
+            ("$9.00 with 50 percent savings"), Amazon's layout since 2026-11.
+            Used only when the buy box is a Kindle buy box.
 
     Returns:
         (current_price, list_price); (None, None) when there is no trustworthy
@@ -61,6 +73,9 @@ def extract_kindle_prices(buybox_text: Optional[str], ku_extra_text: Optional[st
             current = float(kindle_match.group(1).replace(',', ''))
             if current == 0:
                 return 0.0, 0.0  # explicitly free to buy
+
+    if current is None and is_kindle_buybox(buybox_text):
+        current = parse_price(price_to_pay_text)
 
     if current is None:
         for text in selector_texts:

@@ -81,6 +81,10 @@ KINDLE_PRICE_SELECTORS = [
     '.kindle-price .a-color-price',
     '.ebook-price-value',
 ]
+# Amazon's buy-box layout since 2026-11 has no "Kindle Price:" label; the price is
+# in this accessibility label ("$9.00 with 50 percent savings"). Trusted only in a
+# Kindle buy box (see price_parser.is_kindle_buybox).
+PRICE_TO_PAY_SELECTOR = '#buybox .apex-pricetopay-accessibility-label'
 
 
 # Amazon bot checks: the "Click the button below to continue shopping"
@@ -126,6 +130,13 @@ BOT_CHECKS: List[Dict[str, Any]] = []
 # Alert when this many product pages stay blocked in one run. One or two are
 # normal (the soft interstitial often greets the first request of a run).
 PRODUCT_BLOCK_ALERT_THRESHOLD = 5
+
+# Tracked samples are Kindle books, so nearly all should yield a price. When most
+# don't, the scraper no longer matches Amazon's page layout. On 2026-11-11 a buy-box
+# redesign made every price check fail, and the runs silently reported "No deals
+# found" for five days, so this case now sends an alert email.
+PRICE_FAILURE_ALERT_MIN_CHECKED = 10
+PRICE_FAILURE_ALERT_RATIO = 0.5
 
 
 def wait_for_human(page, timeout_seconds: int, poll_seconds: int = 3) -> bool:
@@ -211,6 +222,41 @@ def send_bot_check_alert(config: Config, events: List[Dict[str, Any]],
     notifier.send_email(config.get('email.to_address'),
                         "Kindle Deals: Amazon needs a human check", html)
     logger.info("Sent bot-check alert email")
+
+
+def needs_price_failure_alert(priced: int, unpriced: int) -> bool:
+    """True if so many tracked books had no price that the scraper is likely broken."""
+    total = priced + unpriced
+    return total >= PRICE_FAILURE_ALERT_MIN_CHECKED and unpriced / total >= PRICE_FAILURE_ALERT_RATIO
+
+
+def send_price_failure_alert(config: Config, priced: int, unpriced: int,
+                             examples: List[str], dry_run: bool = False) -> None:
+    """Email the user that price scraping is failing (likely an Amazon layout change)."""
+    total = priced + unpriced
+    items = "".join(f"<li><a href=\"{html_lib.escape(u)}\">{html_lib.escape(u)}</a></li>"
+                    for u in examples[:10])
+    html = (
+        "<html><body style=\"font-family: sans-serif\">"
+        "<h2>Kindle Deals: price checks are failing</h2>"
+        f"<p>No Kindle price could be read for {unpriced} of {total} tracked books this run, "
+        "so deals are not being detected. Amazon has most likely changed its product page "
+        "layout and <code>src/price_parser.py</code> needs updating.</p>"
+        f"<p>Examples:</p><ul>{items}</ul>"
+        "</body></html>"
+    )
+    if dry_run:
+        logger.info(f"DRY RUN: would send price-failure alert ({unpriced}/{total} unpriced)")
+        return
+    notifier = EmailNotifier(
+        smtp_server=config.get('email.smtp_server'),
+        smtp_port=config.get('email.smtp_port'),
+        from_address=config.get('email.from_address'),
+        password=config.get_email_password()
+    )
+    notifier.send_email(config.get('email.to_address'),
+                        "Kindle Deals: price checks are failing", html)
+    logger.info("Sent price-failure alert email")
 
 
 def _inner_text(page, selector: str) -> str:
@@ -356,6 +402,7 @@ def scrape_book_info(page, asin: str, domain: str = 'amazon.com',
             _inner_text(page, '#buybox'),
             _inner_text(page, '.kindleExtraMessage'),
             [_inner_text(page, sel) for sel in KINDLE_PRICE_SELECTORS],
+            _inner_text(page, PRICE_TO_PAY_SELECTOR),
         )
         if current_price is None:
             logger.debug(f"No Kindle buy price found for {asin}")
@@ -747,6 +794,7 @@ async def _async_scrape_book_info(page, asin: str, domain: str = 'amazon.com') -
             await _async_inner_text(page, '#buybox'),
             await _async_inner_text(page, '.kindleExtraMessage'),
             [await _async_inner_text(page, sel) for sel in KINDLE_PRICE_SELECTORS],
+            await _async_inner_text(page, PRICE_TO_PAY_SELECTOR),
         )
 
         return {'title': title, 'author': author, 'cover_url': cover_url,
@@ -1017,6 +1065,8 @@ def check_deals(config: Config, db: Database, target_asin: str = None, force: bo
     screenshot_dir = os.path.dirname(session_path)
     run_purchase_count = 0
     purchased_asins = []
+    priced_count = 0  # Phase 1 books with a Kindle price (scraper health)
+    unpriced_urls: List[str] = []
 
     # Get current deal day (considers 3 AM Eastern reset)
     deal_day = get_current_deal_day()
@@ -1137,7 +1187,9 @@ def check_deals(config: Config, db: Database, target_asin: str = None, force: bo
                         # Handle free books (price could be 0 or None)
                         if current_price is None:
                             logger.warning(f"Could not determine price for {title}")
+                            unpriced_urls.append(url)
                             continue
+                        priced_count += 1
 
                         # If no list price, use current price
                         if list_price is None:
@@ -1351,6 +1403,14 @@ def check_deals(config: Config, db: Database, target_asin: str = None, force: bo
         db.mark_book_deleted(asin)
     if purchased_asins:
         logger.info(f"Marked {len(purchased_asins)} auto-purchased book(s) as owned/untracked")
+
+    if needs_price_failure_alert(priced_count, len(unpriced_urls)):
+        logger.error(f"No price for {len(unpriced_urls)} of {priced_count + len(unpriced_urls)} "
+                     "tracked books - Amazon's page layout has likely changed")
+        try:
+            send_price_failure_alert(config, priced_count, len(unpriced_urls), unpriced_urls, dry_run)
+        except Exception as e:
+            logger.error(f"Failed to send price-failure alert: {e}")
 
     if needs_bot_check_alert(BOT_CHECKS):
         try:
