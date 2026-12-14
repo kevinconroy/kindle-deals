@@ -149,3 +149,11 @@ def test_rank_deals_for_email_no_limit_returns_all():
     deals = [{'asin': str(i), 'current_price': 1.0, 'list_price': 10.0} for i in range(50)]
     assert len(rank_deals_for_email(deals, limit=None)) == 50
     assert len(rank_deals_for_email(deals, limit=0)) == 50
+
+
+def test_filter_by_email_price_drops_anything_over_cap():
+    from src.deal_logic import filter_by_email_price
+    deals = [{'asin': 'A', 'current_price': 2.99}, {'asin': 'B', 'current_price': 5.00},
+             {'asin': 'C', 'current_price': 5.01}, {'asin': 'D', 'current_price': 9.00}]
+    assert [d['asin'] for d in filter_by_email_price(deals, 5.00)] == ['A', 'B']
+    assert len(filter_by_email_price(deals, 0)) == 4  # 0 disables the cap

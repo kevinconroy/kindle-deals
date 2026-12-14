@@ -2,7 +2,7 @@ import smtplib
 import html as html_lib
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
-from typing import List, Dict, Any
+from typing import List, Dict, Any, Optional
 
 
 class EmailNotifier:
@@ -103,15 +103,18 @@ class EmailNotifier:
         # Auto-purchased badge
         auto_purchased = book.get('auto_purchased')
         if auto_purchased:
-            book_html += """
-                <div class="auto-purchased">Auto-purchased</div>
+            note = book.get('purchase_note')
+            note_html = f" &mdash; {html_lib.escape(note)}" if note else ""
+            book_html += f"""
+                <div class="auto-purchased">Auto-purchased{note_html}</div>
 """
 
-        # Manual-purchase warning: eligible deal we did NOT auto-buy because
-        # points could not be applied (we never spend cash without confirmation)
+        # Manual-purchase warning: eligible deal we did NOT auto-buy (we never
+        # spend cash without confirmation); the reason says why.
         if book.get('needs_manual_purchase'):
-            book_html += """
-                <div class="needs-manual">&#9888; Manual purchase needed &mdash; points not applied</div>
+            reason = book.get('manual_reason') or 'points not applied'
+            book_html += f"""
+                <div class="needs-manual">&#9888; Manual purchase needed &mdash; {html_lib.escape(reason)}</div>
 """
 
         # Format price display
@@ -161,7 +164,8 @@ class EmailNotifier:
         return book_html
 
     @staticmethod
-    def generate_email_html(books: List[Dict[str, Any]], recommended_deals: List[Dict[str, Any]] = None) -> str:
+    def generate_email_html(books: List[Dict[str, Any]], recommended_deals: List[Dict[str, Any]] = None,
+                            run_status: Optional[List[str]] = None) -> str:
         """
         Generate HTML email content from book data.
 
@@ -179,6 +183,8 @@ class EmailNotifier:
                 - list_price: Original list price
             recommended_deals: Optional list of recommended book dictionaries.
                 When provided, enables the two-section layout.
+            run_status: Optional lines summarising the run ("Tracked titles: 66
+                checked, 75 blocked by Amazon"), shown at the top of the email.
 
         Returns:
             HTML string for email body
@@ -356,12 +362,23 @@ class EmailNotifier:
             font-size: 12px;
             font-weight: bold;
             margin: 6px 0;
+        }}
+        .run-status {{
+            background-color: #f3f3f3;
+            color: #555;
+            font-size: 13px;
+            padding: 8px 12px;
+            border-radius: 4px;
+            margin-bottom: 16px;
         }}{css_extra}
     </style>
 </head>
 <body>
     <h1>Kindle Deals Alert</h1>
 """
+        if run_status:
+            html += '    <div class="run-status">' + "<br>".join(
+                html_lib.escape(line) for line in run_status) + "</div>\n"
 
         if two_section_mode:
             # Two-section layout

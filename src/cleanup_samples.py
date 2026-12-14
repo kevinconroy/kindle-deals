@@ -24,14 +24,15 @@ import argparse
 import logging
 import os
 import sys
+import time
 import webbrowser
 from typing import Optional
 from urllib.parse import quote
 
-from check_deals import scrape_book_title_author
+from check_deals import handle_bot_check, pause_seconds, scrape_book_title_author
 from config import Config
 from database import Database
-from sample_cleaner import Outcome, SessionExpired, delete_sample
+from sample_cleaner import BotCheckBlocked, Outcome, SessionExpired, delete_sample
 from scraper import AmazonScraper
 from sync_library import resolve_headless
 
@@ -64,12 +65,20 @@ def delete_samples(config: Config, db: Database, books: list, dry_run: bool,
     domain = config.get('amazon.domain', 'amazon.com')
     action_delay = config.get('scraping.action_delay', 500)
     results = {outcome: [] for outcome in Outcome}
+    # In a visible browser, give a person time to clear Amazon's human check.
+    bot_wait = 0 if headless else config.get('scraping.bot_check_wait_seconds', 300)
+
+    def on_bot_check(page, url):
+        return handle_bot_check(page, 'digital console', url, bot_wait)
 
     with AmazonScraper(session_path, headless) as scraper:
         page = scraper.new_page()
         try:
-            for book in books:
+            check_delay = config.get('scraping.check_delay', 5000)
+            for index, book in enumerate(books):
                 asin = book['asin']
+                if index:
+                    time.sleep(pause_seconds(check_delay))  # gentler pace, fewer human checks
                 if not book.get('title'):
                     # The sync flags dual-state books before check_deals ever scrapes
                     # them, so they can reach here untitled; the console needs a title.
@@ -81,7 +90,16 @@ def delete_samples(config: Config, db: Database, books: list, dry_run: bool,
                         logger.info(f"{asin}: fetched title '{info['title']}'")
                 try:
                     outcome = delete_sample(page, asin, book.get('title'), domain,
-                                            dry_run=dry_run, action_delay=action_delay)
+                                            dry_run=dry_run, action_delay=action_delay,
+                                            on_bot_check=on_bot_check)
+                except BotCheckBlocked as e:
+                    # Nothing was deleted for this book; every later page is blocked too.
+                    scraper.mark_session_invalid()
+                    skipped = books[index:]
+                    results[Outcome.BLOCKED].extend(skipped)
+                    logger.error(f"{e}. Skipping the remaining {len(skipped)} book(s); "
+                                 "they are retried next run.")
+                    break
                 except SessionExpired as e:
                     scraper.mark_session_invalid()
                     logger.error(f"{e}. Sign in with `python src/sync_library.py --login`, then retry.")
@@ -108,6 +126,8 @@ REPORT_HEADINGS = {
     Outcome.NO_OWNED_COPY: "Sample kept: only the sample is in the library",
     Outcome.NOT_FOUND: "Sample kept: console search found neither copy",
     Outcome.NO_TITLE: "Skipped: no title in database to search by",
+    Outcome.UNVERIFIED: "Delete clicked, not yet verified (human check) - confirmed next run",
+    Outcome.BLOCKED: "Skipped: Amazon human check blocked the console - retried next run",
     Outcome.FAILED: "FAILED (sample left in place)",
 }
 
@@ -176,7 +196,7 @@ def main():
         results = delete_samples(config, db, books, args.dry_run, args.headless)
         db.close()
         print_report(results)
-        sys.exit(1 if results[Outcome.FAILED] else 0)
+        sys.exit(1 if results[Outcome.FAILED] or results[Outcome.BLOCKED] else 0)
 
     books = db.get_samples_with_owned_copies()
     db.close()

@@ -73,13 +73,20 @@ class Database:
                 )
             """)
 
-            # Migrate existing table to allow NULL title (for existing databases)
+            # Migrate existing table to allow NULL title (for existing databases).
+            # Only when needed: an unconditional ALTER takes an exclusive metadata
+            # lock, so a second process starting up deadlocked a running one
+            # (2026-12-14: the sample cleanup crashed mid-run).
             try:
                 cursor.execute("""
-                    ALTER TABLE books MODIFY title VARCHAR(500) NULL
+                    SELECT IS_NULLABLE FROM information_schema.COLUMNS
+                    WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'books'
+                      AND COLUMN_NAME = 'title'
                 """)
+                row = cursor.fetchone()
+                if row and row[0] == 'NO':
+                    cursor.execute("ALTER TABLE books MODIFY title VARCHAR(500) NULL")
             except Exception:
-                # Ignore if already nullable or other issues
                 pass
 
             # Migrate is_active -> is_sample + is_deleted (for existing databases)

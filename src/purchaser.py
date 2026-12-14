@@ -126,6 +126,17 @@ def purchase_confirmed(page) -> bool:
     return False
 
 
+def human_check_showing(page) -> bool:
+    """True if Amazon's "I am human" checkpoint or captcha replaced the page."""
+    url = getattr(page, 'url', '') or ''
+    if '/checkpoint/' in url or 'validateCaptcha' in url:
+        return True
+    try:
+        return page.locator('form[action*="captcha" i]').count() > 0
+    except Exception:
+        return False
+
+
 def _save_screenshot(page, screenshot_dir: Optional[str], name: str) -> None:
     if not screenshot_dir:
         return
@@ -217,6 +228,14 @@ def attempt_purchase(page, asin: str, current_price: float,
     _save_screenshot(page, screenshot_dir, f"{asin}-after")
 
     if not confirmed:
+        if human_check_showing(page):
+            # 2026-11-16: the order went through, but Amazon showed its human
+            # check where the confirmation page should be. The buy click happened
+            # with points confirmed, so treat it as placed-but-unconfirmed: the
+            # caller records it (so it is never bought twice) and tells the user.
+            return {"success": False, "unconfirmed": True, "points_applied": amount,
+                    "reason": ("order placed with points, but Amazon's human check hid the "
+                               "confirmation - check Your Orders")}
         return {"success": False, "points_applied": None,
                 "reason": "no purchase confirmation"}
 

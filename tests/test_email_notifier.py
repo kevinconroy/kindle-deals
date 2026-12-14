@@ -289,3 +289,26 @@ def test_cover_and_title_link_to_the_book():
     assert re.search(r'<a href="' + re.escape(link) + r'"[^>]*>\s*<img src="https://example.com/cover.jpg"', html)
     assert re.search(r'<a href="' + re.escape(link) + r'"[^>]*>The Great Gatsby</a>', html)
     assert re.search(r'<a href="' + re.escape(link) + r'" class="buy-button"', html)
+
+
+def test_run_status_shown_at_top():
+    html = EmailNotifier.generate_email_html(
+        [], recommended_deals=[],
+        run_status=["Tracked titles: 66 checked, 75 blocked by Amazon (retried next run)"])
+    assert 'class="run-status"' in html
+    assert html.index('run-status">') < html.index('Tracked Deals</h2>')
+    assert '75 blocked by Amazon' in html
+
+
+def test_no_run_status_box_without_status():
+    assert 'class="run-status"' not in EmailNotifier.generate_email_html([], recommended_deals=[])
+
+
+def test_unconfirmed_purchase_note_and_manual_reason_shown():
+    base = {'asin': 'B0X', 'title': 'T', 'current_price': 2.99, 'list_price': 2.99}
+    html = EmailNotifier.generate_email_html([
+        dict(base, auto_purchased=True, purchase_note="check Your Orders"),
+        dict(base, asin='B0Y', needs_manual_purchase=True, manual_reason='price changed'),
+    ], recommended_deals=[])
+    assert 'Auto-purchased &mdash; check Your Orders' in html
+    assert 'Manual purchase needed &mdash; price changed' in html

@@ -124,3 +124,17 @@ def test_attempt_purchase_not_confirmed(monkeypatch):
                                         points_confirm_timeout=0)
     assert result['success'] is False
     assert 'confirm' in result['reason'].lower()
+
+
+def test_human_check_after_buy_click_is_unconfirmed_not_failed(monkeypatch):
+    """2026-11-16: the order went through but the human check hid the confirmation."""
+    _patch(monkeypatch, label="Use $2.99 (299 points) of Amazon Rewards Visa Card points",
+           box_ok=True, confirmed=False)
+    page = _DummyPage()
+    page.url = 'https://www.amazon.com/checkpoint/continue?token=x'
+    result = purchaser.attempt_purchase(page, 'B07QPHT8CB', 2.99, action_delay=0,
+                                        points_confirm_timeout=0)
+    assert result['success'] is False
+    assert result['unconfirmed'] is True
+    assert result['points_applied'] == 2.99
+    assert 'Your Orders' in result['reason']

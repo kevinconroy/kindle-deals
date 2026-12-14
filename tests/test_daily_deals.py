@@ -350,15 +350,18 @@ def test_scrape_daily_deals_waits_through_human_check():
     assert check_deals.scrape_daily_deals(page, bot_wait=60) == ['B000FBJHDA']
 
 
-def test_bot_check_alert_threshold():
-    def ev(where, resolved=False):
-        return {'where': where, 'url': 'u', 'resolved': resolved}
-
-    assert check_deals.needs_bot_check_alert([ev('daily deals')])
-    assert not check_deals.needs_bot_check_alert([ev('daily deals', resolved=True)])
-    assert not check_deals.needs_bot_check_alert([ev('product B0X')] * 4)
-    assert check_deals.needs_bot_check_alert([ev('product B0X')] * 5)
-    assert not check_deals.needs_bot_check_alert([])
+def test_run_status_lines():
+    stats = {'tracked_total': 141, 'tracked_checked': 66,
+             'rec_total': 505, 'rec_checked': 505, 'daily_scanned': 150}
+    assert check_deals.run_status_lines(stats, []) == [
+        "Tracked titles: 66 checked, 75 blocked by Amazon (retried next run)",
+        "Recommendations: 505 checked",
+        "Daily deals: 150 scanned",
+    ]
+    blocked_deals = [{'where': 'daily deals', 'url': 'u', 'resolved': False}]
+    assert check_deals.run_status_lines({'daily_scanned': 0}, blocked_deals) == [
+        "Daily deals: page blocked by Amazon's human check"]
+    assert check_deals.run_status_lines({}, []) == []  # skipped phases are omitted
 
 
 def test_is_error_page_detects_amazon_500():
@@ -406,3 +409,103 @@ def test_price_failure_alert_dry_run_sends_nothing(monkeypatch):
     monkeypatch.setattr(check_deals, 'EmailNotifier', lambda **kw: sent.append(kw))
     check_deals.send_price_failure_alert(None, 0, 20, ['https://www.amazon.com/dp/B0X'], dry_run=True)
     assert sent == []
+
+
+class _PurchaseDB:
+    def __init__(self):
+        self.purchases, self.deleted = [], []
+
+    def add_purchase(self, asin, price, points):
+        self.purchases.append((asin, price, points))
+
+    def mark_book_deleted(self, asin):
+        self.deleted.append(asin)
+
+
+def _queued(price=2.99):
+    return {'asin': 'B07QPHT8CB', 'title': 'Cerulean', 'current_price': price}
+
+
+def _run_queue(monkeypatch, info, result=None):
+    bought = []
+    monkeypatch.setattr(check_deals, 'scrape_book_info', lambda *a, **k: info)
+
+    def attempt(page, asin, price, **kw):
+        bought.append(asin)
+        return result
+    monkeypatch.setattr(check_deals.purchaser, 'attempt_purchase', attempt)
+    db, deal = _PurchaseDB(), _queued()
+    purchased = check_deals.run_queued_purchases(None, db, [deal], 'amazon.com')
+    return db, deal, purchased, bought
+
+
+def test_queued_purchase_buys_when_price_unchanged(monkeypatch):
+    db, deal, purchased, bought = _run_queue(
+        monkeypatch, {'current_price': 2.99},
+        {'success': True, 'points_applied': 2.99, 'reason': 'purchased'})
+    assert bought == ['B07QPHT8CB'] and purchased == ['B07QPHT8CB']
+    assert db.purchases == [('B07QPHT8CB', 2.99, 2.99)]
+    assert deal['auto_purchased'] is True
+
+
+def test_queued_purchase_skipped_when_price_changed(monkeypatch):
+    db, deal, purchased, bought = _run_queue(monkeypatch, {'current_price': 4.50})
+    assert bought == [] and purchased == [] and db.purchases == []
+    assert deal['needs_manual_purchase'] is True
+
+
+def test_queued_purchase_skipped_when_page_blocked(monkeypatch):
+    db, deal, purchased, bought = _run_queue(monkeypatch, None)
+    assert bought == [] and db.purchases == []
+    assert 'blocked' in deal['manual_reason']
+
+
+def test_queued_purchase_dropped_when_already_owned(monkeypatch):
+    db, deal, purchased, bought = _run_queue(monkeypatch, {'already_owned': True})
+    assert bought == [] and db.deleted == ['B07QPHT8CB'] and deal['drop'] is True
+
+
+def test_unconfirmed_purchase_is_recorded_so_it_is_never_rebought(monkeypatch):
+    db, deal, purchased, bought = _run_queue(
+        monkeypatch, {'current_price': 2.99},
+        {'success': False, 'unconfirmed': True, 'points_applied': 2.99, 'reason': 'hidden'})
+    assert db.purchases == [('B07QPHT8CB', 2.99, 2.99)]
+    assert deal['auto_purchased'] is True and 'Your Orders' in deal['purchase_note']
+
+
+def test_failed_purchase_is_not_recorded(monkeypatch):
+    db, deal, purchased, bought = _run_queue(
+        monkeypatch, {'current_price': 2.99},
+        {'success': False, 'points_applied': None, 'reason': 'points not applied'})
+    assert db.purchases == [] and deal['needs_manual_purchase'] is True
+
+
+def test_tracked_samples_in_daily_deals_become_tracked_deals():
+    daily = [{'asin': 'B084357H23', 'current_price': 2.99, 'match_reason': 'Same author'},
+             {'asin': 'B000FBFNT2', 'current_price': 2.99, 'match_reason': 'Same author'}]
+    own, rest = check_deals.split_tracked_daily_deals(daily, {'B084357H23'})
+    assert [d['asin'] for d in own] == ['B084357H23']
+    assert [d['asin'] for d in rest] == ['B000FBFNT2']
+    assert 'match_reason' not in own[0] and own[0]['auto_purchased'] is False
+
+
+def test_pause_seconds_is_delay_plus_jitter():
+    for _ in range(50):
+        assert 5.0 <= check_deals.pause_seconds(5000) <= 8.0
+
+
+def test_tracked_daily_deal_already_found_in_phase1_is_not_added_twice():
+    """2026-12-14: Rabbit Cake was found by Phase 1 and again on the deals page;
+    it was queued to buy twice, emailed twice and notified twice."""
+    daily = [{'asin': 'B01N3MPFHR', 'current_price': 2.99, 'match_reason': 'Same author'},
+             {'asin': 'B000FBFNT2', 'current_price': 2.99, 'match_reason': 'Same author'}]
+    own, rest = check_deals.split_tracked_daily_deals(
+        daily, {'B01N3MPFHR'}, already_found={'B01N3MPFHR'})
+    assert own == []
+    assert [d['asin'] for d in rest] == ['B000FBFNT2']
+
+
+def test_assign_deal_sections_dedupes_within_tracked():
+    tracked = [{'asin': 'B01N3MPFHR'}, {'asin': 'B01N3MPFHR'}, {'asin': 'B0OTHER001'}]
+    tracked_out, _ = check_deals.assign_deal_sections(tracked, [], [])
+    assert [d['asin'] for d in tracked_out] == ['B01N3MPFHR', 'B0OTHER001']

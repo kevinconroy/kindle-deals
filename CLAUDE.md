@@ -210,6 +210,12 @@ The application consists of these main modules:
    - SAFETY: treats the points-label amount ("Use $X.XX (N points)") as the authoritative charge, not the scraped price. Aborts (never buys) if the charge exceeds `max_points`, if the charge doesn't match the scraped on-sale price within a cent (wrong price / not actually on sale / partial coverage), or if `payment.applicableBalances[0]=ExternalPoints` is not confirmed in the buyOneClick form before clicking. The checkbox has no name/value; its handler injects that field ~0.5s after ticking, so the code waits for and re-verifies it.
    - Confirms the order before recording it; never touches the adjacent audiobook checkbox
    - 1-Click is instant (no review page); writes before/after screenshots to the session dir
+   - Purchases are deferred to the end of the Phase 1/2 browser session (`run_queued_purchases()`),
+     which re-reads the price and buys only if unchanged. On 2026-11-16 a 1-Click set off Amazon's
+     human check, which hid the order confirmation and blocked the 75 tracked books after it.
+   - If the human check replaces the confirmation page, the order was placed (points were already
+     confirmed): `attempt_purchase()` returns `unconfirmed`, and it is recorded as a purchase so it
+     is never bought twice; the email tells the user to check Your Orders
 
 8. **sample_cleaner.py** - Deletes leftover samples from the digital console
    - Kindle usually keeps the sample after a purchase; this removes it
@@ -222,8 +228,17 @@ The application consists of these main modules:
      (the real `<input>` is hidden; click `{id}_checkmark`), requires it to be the only
      checked box, bulk-deletes, then reloads until the sample is gone and the owned copy remains
    - Amazon removes items asynchronously — the sample can still list for a few seconds
-   - Console search returns nothing for terms containing `&`, `!`, `,` or dashes; `search_term()`
-     keeps the title before `:`/`(` and turns other punctuation (except apostrophes) into spaces
+   - Waits 20s after a delete before the first verification reload (an immediate reload reliably
+     drew the human check) and pauses `check_delay` (+ jitter) between books
+   - Console search returns nothing for terms containing `&`, `!`, `,`, dashes or apostrophes
+     (straight or curly); `search_term()` keeps the title before `:`/`(`, turns punctuation into
+     spaces and drops words containing an apostrophe ("Howl's Moving Castle" → "Moving Castle")
+   - Amazon's "I am human" checkpoint (`/checkpoint/continue`) can block the console, typically
+     right after a bulk delete or after a long scraping run. `is_console_bot_check()` detects it;
+     in a visible browser `cleanup_samples.py` waits (`scraping.bot_check_wait_seconds`) for a
+     person to clear it. Blocked before deleting → the run stops and the rest are retried next run
+     (BLOCKED); blocked after the delete click → UNVERIFIED, and the next run sees "owned, no sample"
+     and marks it removed. Undetected (before 2026-11-15) it looked like "found neither copy"
    - Runs headed per `sync.headless` (same digital-console sign-in problem as the sync)
 
 9. **price_parser.py** - Kindle price extraction (pure functions, shared by both scrapers)
@@ -251,8 +266,11 @@ The application consists of these main modules:
      cheap: in a visible browser it prints a prompt and waits (`scraping.bot_check_wait_seconds`,
      default 300) for the person to clear it, then reloads and continues. Headless runs can't
      wait, so the page is skipped and recorded in `BOT_CHECKS`; if the daily deals page was
-     blocked, Phase 2 is retried in a visible browser. A run ending with the deals page (or 5+
-     product pages) still blocked sends a "needs a human check" alert email. On
+     blocked, Phase 2 is retried in a visible browser. There is no separate alert email: the deals
+     email opens with a status box (`run_status_lines()` from `RUN_STATS`) giving, per phase, how
+     many titles were checked and how many Amazon blocked. Blocked titles aren't recorded as
+     checked, so the next run (or a plain re-run the same day) picks them up. Phase 1 and Phase 3
+     check titles in random order each day so a block never starves the same books. On
      2026-11-10 the daily deals page was stuck behind the checkbox, and Phase 2 had been
      "finding" only the footer's Amazon-card ad link; footer links (`ref_=footer`, `plattr=`)
      are now ignored so a blocked page reports 0 deals and logs the human-check error.
@@ -284,7 +302,11 @@ The application consists of these main modules:
    - `--skip-collections` skips collection management
 2. **check_deals.py** - Checks book prices, daily deals, and recommended books via web scraping, sends notifications
    - Phase 1: Sample book price checks (also auto-purchases eligible samples — see `auto_purchase` config — paying with Rewards points and flagging them as "Auto-purchased" in the email)
-   - Phase 2: Daily deals matching (by author, series, or recommendation) — emailed under Recommended
+   - Phase 2: Daily deals matching (by author, series, or recommendation) — emailed under Recommended.
+     A match that is one of your own tracked samples goes to Tracked (and the purchase queue),
+     unless Phase 1 already found it the same run (`split_tracked_daily_deals(already_found=...)`);
+     `assign_deal_sections()` also dedupes Tracked. 2026-12-14: Rabbit Cake was found by both
+     phases and was queued, emailed and notified twice
    - Phase 3: Parallel recommendation price checking using ThreadPoolExecutor with configurable concurrency
    - Supports `--skip-samples`, `--skip-daily`, and `--skip-recommendations` flags for granular control
 3. **send_notification.py** - Sends test email notifications
@@ -405,6 +427,12 @@ Users are NOT notified if:
 - Book was already notified at the same or lower price within the cooldown window
 - This prevents duplicate notifications for the same deal
 
+### Email Price Cap
+
+No deal priced above `deals.max_email_price` (default $5.00) is ever emailed, in either
+section, however big the discount (`filter_by_email_price()`). A capped deal gets no
+notification row, so it is emailed if its price later falls under the cap.
+
 ### Email Volume
 
 The cooldown surfaces a backlog of long-suppressed deals at once, so each email is
@@ -454,6 +482,7 @@ Configuration is stored in `config.yaml` (created from `config.yaml.example`).
 - `max_price`: Maximum price for automatic deals (default: 4.00)
 - `min_discount_percent`: Minimum discount percentage (default: 50)
 - `notification_cooldown_days`: Days before re-notifying about same book
+- `max_email_price`: Never email a deal priced above this (default: 5.00; 0 = no cap)
 - `recommendation_concurrency`: Number of parallel browser tabs for recommendation checking (default: 3)
 
 **auto_purchase** - Auto-purchase settings (Phase 1)
@@ -467,7 +496,7 @@ Configuration is stored in `config.yaml` (created from `config.yaml.example`).
 - `headless`: Run browser in headless mode
 - `page_load_timeout`: Page load timeout in milliseconds
 - `element_timeout`: Element wait timeout in milliseconds
-- `check_delay`: Delay between checking different books
+- `check_delay`: Delay between page loads in ms (default 5000), plus up to 60% random jitter (`pause_seconds()`). The unattended 6 AM run relies on a slow, irregular pace to avoid Amazon's human check; recommendations also use `deals.recommendation_concurrency: 1`. A full run takes about 2 hours
 - `action_delay`: Delay between page actions
 - `bot_check_wait_seconds`: In a visible browser, how long to wait for you to complete Amazon's
   human check before skipping the page (default 300; 0 = never wait)

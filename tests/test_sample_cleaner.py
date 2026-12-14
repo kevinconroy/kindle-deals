@@ -23,7 +23,12 @@ def test_search_term_strips_punctuation_the_console_cannot_search():
     ) == 'Of Course The Greatest Collection Of Riddles Brain Teasers'
     assert sample_cleaner.search_term(
         'A Short History of Ireland, 1500\u20132000') == 'A Short History of Ireland 1500 2000'
-    assert sample_cleaner.search_term("Howl's Moving Castle (Book 1)") == "Howl's Moving Castle"
+    # The console finds nothing for terms with an apostrophe (straight or curly).
+    assert sample_cleaner.search_term("Howl's Moving Castle (Book 1)") == "Moving Castle"
+    assert sample_cleaner.search_term(
+        "You\u2019re Going to Die and You Haven\u2019t Started Living Yet: Timeless Lessons"
+    ) == "Going to Die and You Started Living Yet"
+    assert sample_cleaner.search_term("Ender's") == "Enders"
 
 
 def test_search_term_keeps_title_when_prefix_is_empty():
@@ -48,7 +53,7 @@ class _Console:
     """Scripted digital console: tracks filter state and what gets clicked."""
 
     def __init__(self, ids, filtered_ids=None, after_ids=None, checked=None,
-                 confirm_ok=True, login=False):
+                 confirm_ok=True, login=False, bot_check=None):
         self.ids = list(ids)
         self.filtered_ids = filtered_ids if filtered_ids is not None else \
             [i for i in ids if i.endswith('Sample')]
@@ -57,14 +62,17 @@ class _Console:
         self.checked = checked
         self.confirm_ok = confirm_ok
         self.login = login
+        self.bot_check = bot_check  # 'before' or 'after' the delete
         self.filtered = False
         self.deleted = False
         self.boxes_checked = []
 
     def install(self, monkeypatch):
-        def open_search(page, url, action_delay):
+        def open_search(page, url, action_delay, on_bot_check=None):
             if self.login:
                 raise sample_cleaner.SessionExpired('login page')
+            if self.bot_check == ('after' if self.deleted else 'before'):
+                raise sample_cleaner.BotCheckBlocked('checkpoint')
             self.filtered = '/booksSamples/' in url
 
         def visible_ids(page):
@@ -184,3 +192,66 @@ def test_session_expired_propagates(monkeypatch):
     _Console([OWNED, SAMPLE], login=True).install(monkeypatch)
     with pytest.raises(sample_cleaner.SessionExpired):
         _run()
+
+
+def test_bot_check_before_delete_stops_without_deleting(monkeypatch):
+    console = _Console([OWNED, SAMPLE], bot_check='before').install(monkeypatch)
+    with pytest.raises(sample_cleaner.BotCheckBlocked):
+        _run()
+    assert console.boxes_checked == []
+    assert console.deleted is False
+
+
+def test_bot_check_after_delete_is_unverified_not_failed(monkeypatch):
+    """2026-11-15: the checkpoint appeared mid-verification and looked like 'both gone'."""
+    console = _Console([OWNED, SAMPLE], bot_check='after').install(monkeypatch)
+    assert _run() == Outcome.UNVERIFIED
+    assert console.deleted is True
+
+
+class _ConsolePage:
+    """Minimal Playwright page for open_search: a URL and no checkboxes."""
+
+    def __init__(self, url):
+        self.url = url
+
+    def goto(self, url):
+        pass
+
+    def wait_for_load_state(self, state):
+        pass
+
+    def wait_for_selector(self, selector, timeout=0):
+        raise TimeoutError()
+
+    def wait_for_timeout(self, ms):
+        pass
+
+    def locator(self, selector):
+        class _L:
+            def count(self):
+                return 0
+        return _L()
+
+
+CHECKPOINT = 'https://www.amazon.com/checkpoint/continue?token=x'
+
+
+def test_open_search_detects_checkpoint():
+    with pytest.raises(sample_cleaner.BotCheckBlocked):
+        sample_cleaner.open_search(_ConsolePage(CHECKPOINT), 'u', 0)
+
+
+def test_open_search_raises_when_human_does_not_clear_check():
+    with pytest.raises(sample_cleaner.BotCheckBlocked):
+        sample_cleaner.open_search(_ConsolePage(CHECKPOINT), 'u', 0, lambda page, url: False)
+
+
+def test_open_search_continues_once_human_clears_check():
+    page = _ConsolePage(CHECKPOINT)
+
+    def cleared(p, url):
+        p.url = 'https://www.amazon.com/hz/mycd/digital-console/contentlist/booksAll/dateDsc/x'
+        return True
+
+    sample_cleaner.open_search(page, 'u', 0, cleared)  # no exception

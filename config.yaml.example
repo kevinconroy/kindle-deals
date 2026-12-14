@@ -26,7 +26,8 @@ deals:
   min_discount_percent: 50
   notification_cooldown_days: 30      # re-notify a still-live deal after this many days (blank to disable)
   max_deals_per_email: 15             # cap deals per email; best discounts first, rest held for later runs (0 = no cap)
-  recommendation_concurrency: 3  # number of parallel browser tabs for recommendation checking
+  max_email_price: 5.00               # never email a deal priced above this, whatever the discount (0 = no cap)
+  recommendation_concurrency: 1  # number of parallel browser tabs for recommendation checking
 
 auto_purchase:
   enabled: true                       # auto-buy eligible samples with 1-Click
@@ -39,7 +40,7 @@ scraping:
   headless: true
   page_load_timeout: 30000
   element_timeout: 10000
-  check_delay: 2000
+  check_delay: 5000  # ms between page loads (+ up to 60% random jitter); slower pacing trips the Amazon human check less
   action_delay: 500
   bot_check_wait_seconds: 300        # visible browser: wait this long for you to complete Amazon's human check (0 = skip)
 

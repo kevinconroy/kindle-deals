@@ -64,6 +64,18 @@ def discount_percent(current_price: Optional[float],
     return max(0.0, (list_price - current_price) / list_price * 100.0)
 
 
+def filter_by_email_price(deals: List[Dict[str, Any]],
+                          max_price: Optional[float]) -> List[Dict[str, Any]]:
+    """
+    Drop deals priced above max_price: the email never recommends anything over it
+    (e.g. a $9.00 book at 50% off). None or 0 disables the cap.
+    """
+    if not max_price:
+        return list(deals)
+    return [d for d in deals if d['current_price'] is not None
+            and d['current_price'] <= max_price + 1e-9]
+
+
 def rank_deals_for_email(deals: List[Dict[str, Any]],
                          limit: Optional[int] = None) -> List[Dict[str, Any]]:
     """

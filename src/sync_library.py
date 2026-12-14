@@ -520,7 +520,10 @@ def sync_library(config: Config, db: Database, dry_run: bool = False,
                     # - Appears as both sample and owned in the current scan, OR
                     # - DB says sample but library shows it as owned (or vice versa)
                     is_dual = asin in dual_in_scan
-                    if existing and not is_dual:
+                    # A book whose sample we already deleted keeps is_sample=1 in the DB
+                    # but lists as owned only; that is the expected end state, not a
+                    # contradiction (it re-flagged 187 cleaned-up books on 2026-11-16).
+                    if existing and not is_dual and not existing.get('sample_removed_date'):
                         db_is_sample = existing['is_sample'] == 1
                         if db_is_sample != is_sample_now:
                             # Contradicting states between DB and library → dual state

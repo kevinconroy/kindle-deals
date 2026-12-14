@@ -5,6 +5,7 @@ import logging
 import asyncio
 import sys
 import os
+import random
 import re
 import time
 from datetime import datetime, timedelta
@@ -13,7 +14,7 @@ from typing import List, Dict, Any, Optional, Tuple
 from config import Config
 from database import Database
 from scraper import AmazonScraper
-from deal_logic import should_notify, is_deal, rank_deals_for_email
+from deal_logic import should_notify, is_deal, rank_deals_for_email, filter_by_email_price
 from similarity_matcher import SimilarityMatcher
 from email_notifier import EmailNotifier
 import purchaser
@@ -124,12 +125,11 @@ def is_error_page(page) -> bool:
 
 
 # Bot checks hit during this run: {'where', 'url', 'resolved'}. Reset per run;
-# unresolved ones trigger an alert email (see needs_bot_check_alert).
+# unresolved ones are reported in the email's status line (run_status_lines).
 BOT_CHECKS: List[Dict[str, Any]] = []
 
-# Alert when this many product pages stay blocked in one run. One or two are
-# normal (the soft interstitial often greets the first request of a run).
-PRODUCT_BLOCK_ALERT_THRESHOLD = 5
+# Per-run counts for the status line at the top of the deals email. Reset per run.
+RUN_STATS: Dict[str, int] = {}
 
 # Tracked samples are Kindle books, so nearly all should yield a price. When most
 # don't, the scraper no longer matches Amazon's page layout. On 2026-11-11 a buy-box
@@ -185,43 +185,92 @@ def handle_bot_check(page, where: str, url: str, wait_seconds: int = 0) -> bool:
     return False
 
 
-def needs_bot_check_alert(events: List[Dict[str, Any]]) -> bool:
-    """True if the run ended with bot checks worth emailing about."""
-    unresolved = [e for e in events if not e['resolved']]
-    if any(e['where'] == 'daily deals' for e in unresolved):
-        return True
-    return len(unresolved) >= PRODUCT_BLOCK_ALERT_THRESHOLD
+def pause_seconds(check_delay_ms: int) -> float:
+    """
+    Pause between page loads: check_delay plus up to 60% random jitter.
+
+    Evenly spaced requests look automated; a varied, slower pace trips Amazon's
+    human check less often (it hit after purchases and deletes in Nov 2026).
+    """
+    return check_delay_ms / 1000 * random.uniform(1.0, 1.6)
 
 
-def send_bot_check_alert(config: Config, events: List[Dict[str, Any]],
-                         dry_run: bool = False) -> None:
-    """Email the user that Amazon's human check blocked part of the run."""
-    unresolved = [e for e in events if not e['resolved']]
-    lines = "".join(f"<li>{html_lib.escape(e['where'])}: <a href=\"{html_lib.escape(e['url'])}\">"
-                    f"{html_lib.escape(e['url'])}</a></li>" for e in unresolved[:20])
-    html = (
-        "<html><body style=\"font-family: sans-serif\">"
-        "<h2>Kindle Deals: Amazon asked for a human check</h2>"
-        f"<p>{len(unresolved)} page(s) were blocked by Amazon's human-verification check "
-        "and were skipped this run:</p>"
-        f"<ul>{lines}</ul>"
-        "<p>To clear it, open one of these links in a browser signed in to the same Amazon "
-        "account and complete the check, or run <code>./check_all_deals.sh --skip-sync</code> "
-        "while you are at the computer &mdash; it will pause and wait for you to click.</p>"
-        "</body></html>"
-    )
-    if dry_run:
-        logger.info(f"DRY RUN: would send bot-check alert for {len(unresolved)} blocked page(s)")
-        return
-    notifier = EmailNotifier(
-        smtp_server=config.get('email.smtp_server'),
-        smtp_port=config.get('email.smtp_port'),
-        from_address=config.get('email.from_address'),
-        password=config.get_email_password()
-    )
-    notifier.send_email(config.get('email.to_address'),
-                        "Kindle Deals: Amazon needs a human check", html)
-    logger.info("Sent bot-check alert email")
+def run_status_lines(stats: Dict[str, int], bot_checks: List[Dict[str, Any]]) -> List[str]:
+    """One line per phase that ran: how many titles were checked and how many Amazon blocked."""
+    def line(label, checked, total):
+        blocked = total - checked
+        text = f"{label}: {checked} checked"
+        if blocked:
+            text += f", {blocked} blocked by Amazon (retried next run)"
+        return text
+
+    lines = []
+    if 'tracked_total' in stats:
+        lines.append(line("Tracked titles", stats['tracked_checked'], stats['tracked_total']))
+    if 'rec_total' in stats:
+        lines.append(line("Recommendations", stats['rec_checked'], stats['rec_total']))
+    if any(e['where'] == 'daily deals' and not e['resolved'] for e in bot_checks):
+        lines.append("Daily deals: page blocked by Amazon's human check")
+    elif 'daily_scanned' in stats:
+        lines.append(f"Daily deals: {stats['daily_scanned']} scanned")
+    return lines
+
+
+def run_queued_purchases(page, db: Database, queue: List[Dict[str, Any]], domain: str,
+                         scraper=None, bot_wait: int = 0, require_full: bool = True,
+                         screenshot_dir: Optional[str] = None, action_delay: int = 500,
+                         max_points: int = 500) -> List[str]:
+    """
+    Auto-buy queued tracked deals at the end of the browser session.
+
+    Re-opens each product page and re-reads the price first (the queue can be an
+    hour old), then buys only if it is unchanged. Updates each deal dict in place
+    for the email. Returns the ASINs recorded as purchased.
+    """
+    purchased = []
+    for deal in queue:
+        asin, title, price = deal['asin'], deal['title'], deal['current_price']
+        info = scrape_book_info(page, asin, domain=domain, scraper=scraper, bot_wait=bot_wait)
+        reason = None
+        if not info or info.get('transient_error'):
+            reason = "Amazon blocked the product page before buying"
+        elif info.get('already_owned'):
+            db.mark_book_deleted(asin)
+            deal['drop'] = True  # bought some other way; nothing to tell the user
+            logger.info(f"Not buying {title}: already in your library")
+            continue
+        elif info.get('current_price') is None or abs(info['current_price'] - price) > 0.01:
+            reason = f"price changed before buying (now {info.get('current_price')})"
+        if reason:
+            deal['needs_manual_purchase'] = True
+            deal['manual_reason'] = reason
+            logger.warning(f"Did NOT auto-purchase {title} (${price:.2f}): {reason}")
+            continue
+
+        result = purchaser.attempt_purchase(
+            page, asin, price, require_full_coverage=require_full,
+            screenshot_dir=screenshot_dir, action_delay=action_delay / 1000,
+            max_points=max_points)
+        if result['success'] or result.get('unconfirmed'):
+            # Record immediately (idempotency): an unconfirmed order was placed with
+            # points confirmed, and must never be bought a second time.
+            db.add_purchase(asin, price, result['points_applied'])
+            purchased.append(asin)
+            deal['auto_purchased'] = True
+            deal['points_applied'] = result['points_applied']
+            if result.get('unconfirmed'):
+                deal['purchase_note'] = "Amazon's human check hid the confirmation; check Your Orders"
+                logger.warning(f"AUTO-PURCHASE UNCONFIRMED {title} - ${price:.2f}: {result['reason']}")
+            else:
+                logger.info(f"AUTO-PURCHASED {title} - ${price:.2f} "
+                            f"(points ${result['points_applied']:.2f})")
+        else:
+            # We did NOT buy (never spend cash without confirmation).
+            deal['needs_manual_purchase'] = True
+            deal['manual_reason'] = result['reason']
+            logger.warning(f"Did NOT auto-purchase {title} (${price:.2f}): "
+                           f"{result['reason']}. Flagged for manual confirmation.")
+    return purchased
 
 
 def needs_price_failure_alert(priced: int, unpriced: int) -> bool:
@@ -549,13 +598,43 @@ def assign_deal_sections(tracked: List[Dict[str, Any]], daily: List[Dict[str, An
     alongside Phase 3. Each ASIN appears once: a book already in Tracked is
     dropped from Recommended, and daily deals win over Phase 3 duplicates.
     """
-    seen = {d['asin'] for d in tracked}
+    seen = set()
+    unique_tracked = []
+    for deal in tracked:  # a tracked sample can arrive from Phase 1 and Phase 2
+        if deal['asin'] not in seen:
+            seen.add(deal['asin'])
+            unique_tracked.append(deal)
     merged = []
     for deal in daily + recommended:
         if deal['asin'] not in seen:
             seen.add(deal['asin'])
             merged.append(deal)
-    return tracked, merged
+    return unique_tracked, merged
+
+
+def split_tracked_daily_deals(daily: List[Dict[str, Any]], tracked_asins: set,
+                              already_found: Optional[set] = None
+                              ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """
+    Separate daily-deal matches that are the user's own tracked samples.
+
+    Phase 2 records every deal it checks, so Phase 1 skips those books for the
+    rest of the day; a tracked sample found on the deals page must therefore be
+    handled as a tracked deal (Tracked section, auto-purchase) right here.
+    2026-11-16: Addie LaRue ($2.99, tracked) only reached the Recommended section.
+
+    A tracked sample Phase 1 already found (`already_found`) is dropped from both
+    lists. 2026-12-14: Rabbit Cake was found by both phases and queued to buy,
+    emailed and notified twice.
+    """
+    already_found = already_found or set()
+    own = [d for d in daily if d['asin'] in tracked_asins and d['asin'] not in already_found]
+    rest = [d for d in daily if d['asin'] not in tracked_asins]
+    for deal in own:
+        deal.pop('match_reason', None)
+        deal.update(auto_purchased=False, points_applied=None,
+                    needs_manual_purchase=False, manual_reason=None)
+    return own, rest
 
 
 def check_daily_deals_phase(page, db: Database, check_delay: int, dry_run: bool = False,
@@ -579,6 +658,7 @@ def check_daily_deals_phase(page, db: Database, check_delay: int, dry_run: bool 
 
     deals_found = []
     deal_asins = scrape_daily_deals(page, domain=domain, bot_wait=bot_wait)
+    RUN_STATS['daily_scanned'] = len(deal_asins)
     consecutive_errors = 0
     logger.info(f"Checking {len(deal_asins)} daily deals for matches...")
 
@@ -607,7 +687,7 @@ def check_daily_deals_phase(page, db: Database, check_delay: int, dry_run: bool 
         # Step 1: Lightweight scrape for match check only (avoids full scrape for non-matches)
         light_info = scrape_book_title_author(page, asin, domain=domain, scraper=scraper,
                                               bot_wait=bot_wait)
-        time.sleep(check_delay / 1000)  # Delay after every page load to avoid rate limiting
+        time.sleep(pause_seconds(check_delay))  # Delay after every page load to avoid rate limiting
 
         if light_info and light_info.get('transient_error'):
             consecutive_errors += 1
@@ -642,7 +722,7 @@ def check_daily_deals_phase(page, db: Database, check_delay: int, dry_run: bool 
         # Step 3: Only full-scrape books that actually matched
         book_info = scrape_book_info(page, asin, domain=domain, scraper=scraper,
                                      bot_wait=bot_wait)
-        time.sleep(check_delay / 1000)  # Delay after every full scrape
+        time.sleep(pause_seconds(check_delay))  # Delay after every full scrape
 
         if book_info and book_info.get('transient_error'):
             continue  # not recorded, so it is retried
@@ -852,7 +932,7 @@ async def _async_scrape_recommendations(session_path: str, headless: bool,
                 logger.error(f"Worker error for {asin}: {e}")
             finally:
                 await page_pool.put(page)
-            await asyncio.sleep(check_delay / 1000)
+            await asyncio.sleep(pause_seconds(check_delay))
             return (asin, result)
 
         pages = []
@@ -925,6 +1005,7 @@ def check_recommendations_phase(session_path: str, headless: bool, page_timeout:
         logger.info("No unchecked recommendation ASINs to process")
         return []
 
+    random.shuffle(rec_asins)  # see Phase 1: don't starve the same books when blocked
     logger.info(f"Checking {len(rec_asins)} recommended books with {concurrency} parallel tabs...")
 
     # Run async scraping
@@ -937,6 +1018,7 @@ def check_recommendations_phase(session_path: str, headless: bool, page_timeout:
     deals_found = []
     error_count = 0
     transient_count = 0
+    blocked_count = 0
 
     # Reconnect after potentially long async scraping session
     db.ping_reconnect()
@@ -956,6 +1038,7 @@ def check_recommendations_phase(session_path: str, headless: bool, page_timeout:
             continue
 
         if book_info.get('session_invalid'):
+            blocked_count += 1
             logger.warning(f"Session invalid during recommendation check for {asin} — skipping (will retry tomorrow)")
             continue
 
@@ -1020,6 +1103,9 @@ def check_recommendations_phase(session_path: str, headless: bool, page_timeout:
                 # add_notification happens post-email (see check_deals)
                 db.add_deal_check(asin, was_deal=True, notified=notified_flag)
 
+    blocked = blocked_count + transient_count
+    RUN_STATS['rec_total'] = len(rec_asins)
+    RUN_STATS['rec_checked'] = len(scrape_results) - blocked
     logger.info(f"Recommendation check complete: {len(scrape_results)} checked, {error_count} errors, "
                 f"{transient_count} Amazon error pages (retried next run), {len(deals_found)} deals found")
     if transient_count > len(scrape_results) // 2:
@@ -1049,12 +1135,13 @@ def check_deals(config: Config, db: Database, target_asin: str = None, force: bo
 
     headless = config.get('scraping.headless', True)
     page_timeout = config.get('scraping.page_timeout', 30) * 1000
-    check_delay = config.get('scraping.check_delay', 2000)
+    check_delay = config.get('scraping.check_delay', 5000)
     amazon_domain = config.get('amazon.domain', 'amazon.com')
 
     # Auto-purchase settings
     cooldown_days = config.get('deals.notification_cooldown_days')
     max_per_email = config.get('deals.max_deals_per_email', 15)
+    max_email_price = config.get('deals.max_email_price', 5.00)
 
     ap_enabled = config.get('auto_purchase.enabled', False)
     ap_max_price = config.get('auto_purchase.max_price', 5.00)
@@ -1063,8 +1150,30 @@ def check_deals(config: Config, db: Database, target_asin: str = None, force: bo
     ap_max_points = config.get('auto_purchase.max_points', 500)
     action_delay = config.get('scraping.action_delay', 500)
     screenshot_dir = os.path.dirname(session_path)
-    run_purchase_count = 0
     purchased_asins = []
+    purchase_queue: List[Dict[str, Any]] = []  # tracked deals to auto-buy at session end
+
+    def take_tracked_daily_deals(deals: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Move tracked samples out of the daily deals into Tracked (+ purchase queue)."""
+        own, rest = split_tracked_daily_deals(deals, {b['asin'] for b in db.get_sample_books()},
+                                              already_found={d['asin'] for d in tracked_deals})
+        for deal in own:
+            tracked_deals.append(deal)
+            if (ap_enabled and not dry_run and deal['current_price'] <= ap_max_price
+                    and len(purchase_queue) < ap_max_per_run and not db.is_purchased(deal['asin'])):
+                purchase_queue.append(deal)
+        return rest
+
+    def buy_queued(buy_page, buy_scraper, wait) -> None:
+        nonlocal tracked_deals
+        if not purchase_queue:
+            return
+        purchased_asins.extend(run_queued_purchases(
+            buy_page, db, purchase_queue, amazon_domain, buy_scraper, wait,
+            require_full=ap_require_full, screenshot_dir=screenshot_dir,
+            action_delay=action_delay, max_points=ap_max_points))
+        purchase_queue.clear()
+        tracked_deals = [d for d in tracked_deals if not d.get('drop')]
     priced_count = 0  # Phase 1 books with a Kindle price (scraper health)
     unpriced_urls: List[str] = []
 
@@ -1079,6 +1188,7 @@ def check_deals(config: Config, db: Database, target_asin: str = None, force: bo
     # A visible browser can wait for a person to clear Amazon's human check;
     # a headless one cannot, so it records the block for the alert instead.
     BOT_CHECKS.clear()
+    RUN_STATS.clear()
     bot_wait_config = config.get('scraping.bot_check_wait_seconds', 300) or 0
     bot_wait = 0 if headless else bot_wait_config
 
@@ -1131,6 +1241,11 @@ def check_deals(config: Config, db: Database, target_asin: str = None, force: bo
                 if skipped_count > 0:
                     logger.info(f"Skipped {skipped_count} books already checked today (use --force to override)")
 
+                # Random order each day: when Amazon blocks part of a run, a fixed
+                # order would starve the same books every time.
+                random.shuffle(books)
+                RUN_STATS['tracked_total'] = len(books)
+                RUN_STATS['tracked_checked'] = 0
                 logger.info(f"Checking {len(books)} active books for deals...")
 
                 # Bulk pre-fetch previous prices and last notifications to avoid N+1 queries
@@ -1163,6 +1278,7 @@ def check_deals(config: Config, db: Database, target_asin: str = None, force: bo
                                 break
                             continue
                         consecutive_errors = 0
+                        RUN_STATS['tracked_checked'] += 1
 
                         # Check if book is already owned
                         if book_info.get('already_owned'):
@@ -1203,51 +1319,23 @@ def check_deals(config: Config, db: Database, target_asin: str = None, force: bo
                         notify = should_notify(current_price, list_price, last_notified_price,
                                                bulk_last_notif_dates.get(asin), cooldown_days)
 
-                        # Auto-purchase: tracked sample, qualifies as a deal, <= cap,
-                        # points fully cover, not already bought, under per-run cap.
-                        auto_purchased = False
-                        points_applied = None
-                        needs_manual_purchase = False
-                        manual_reason = None
+                        # Auto-purchase candidate: tracked sample, qualifies as a deal,
+                        # <= cap, not already bought, under per-run cap. The purchase
+                        # itself is deferred to the end of the browser session
+                        # (run_queued_purchases): a 1-Click often triggers Amazon's
+                        # human check, which then blocked every later page
+                        # (2026-11-16: 75 tracked books skipped after one purchase).
                         deal_qualifies = is_deal(current_price, list_price)
-                        if (ap_enabled and not dry_run and deal_qualifies
-                                and current_price is not None
-                                and current_price <= ap_max_price
-                                and run_purchase_count < ap_max_per_run
-                                and not db.is_purchased(asin)):
-                            result = purchaser.attempt_purchase(
-                                page, asin, current_price,
-                                require_full_coverage=ap_require_full,
-                                screenshot_dir=screenshot_dir,
-                                action_delay=action_delay / 1000,
-                                max_points=ap_max_points
-                            )
-                            if result['success']:
-                                auto_purchased = True
-                                points_applied = result['points_applied']
-                                run_purchase_count += 1
-                                # Idempotency: record immediately (before email)
-                                db.add_purchase(asin, current_price, points_applied)
-                                purchased_asins.append(asin)
-                                logger.info(
-                                    f"AUTO-PURCHASED {title} - ${current_price:.2f} "
-                                    f"(points ${points_applied:.2f})"
-                                )
-                            else:
-                                # We did NOT buy (never spend cash without confirmation).
-                                # Surface it so the user can decide to buy manually.
-                                needs_manual_purchase = True
-                                manual_reason = result['reason']
-                                logger.warning(
-                                    f"Did NOT auto-purchase {title} (${current_price:.2f}): "
-                                    f"{result['reason']}. Flagged for manual confirmation."
-                                )
-                        elif (ap_enabled and dry_run and deal_qualifies
-                              and current_price is not None and current_price <= ap_max_price):
+                        purchase_candidate = (ap_enabled and not dry_run and deal_qualifies
+                                              and current_price <= ap_max_price
+                                              and len(purchase_queue) < ap_max_per_run
+                                              and not db.is_purchased(asin))
+                        if (ap_enabled and dry_run and deal_qualifies
+                                and current_price <= ap_max_price):
                             logger.info(f"DRY RUN: would attempt auto-purchase {title} (${current_price:.2f})")
 
-                        # Notify if we're notifying, auto-purchased, or it needs manual action
-                        notify_record = notify or auto_purchased or needs_manual_purchase
+                        # Notify if we're notifying or it may be bought
+                        notify_record = notify or purchase_candidate
 
                         # Wrap all per-book writes in a single atomic batch
                         if not dry_run:
@@ -1275,12 +1363,14 @@ def check_deals(config: Config, db: Database, target_asin: str = None, force: bo
                                 'list_price': list_price,
                                 'previous_price': previous_price,
                                 'savings_percent': savings_percent,
-                                'auto_purchased': auto_purchased,
-                                'points_applied': points_applied,
-                                'needs_manual_purchase': needs_manual_purchase,
-                                'manual_reason': manual_reason
+                                'auto_purchased': False,
+                                'points_applied': None,
+                                'needs_manual_purchase': False,
+                                'manual_reason': None
                             }
                             tracked_deals.append(deal)
+                            if purchase_candidate:
+                                purchase_queue.append(deal)
 
                             # Log with proper formatting (handle free books)
                             if current_price == 0:
@@ -1289,7 +1379,7 @@ def check_deals(config: Config, db: Database, target_asin: str = None, force: bo
                                 logger.info(f"Deal found: {title} - ${current_price:.2f} ({savings_percent}% off)")
 
                         # Delay between checks to avoid rate limiting
-                        time.sleep(check_delay / 1000)
+                        time.sleep(pause_seconds(check_delay))
 
                     except Exception as e:
                         logger.error(f"Failed to process {asin}: {e}")
@@ -1304,6 +1394,12 @@ def check_deals(config: Config, db: Database, target_asin: str = None, force: bo
                                                       force=force,
                                                       cooldown_days=cooldown_days,
                                                       bot_wait=bot_wait)
+
+                daily_deals = take_tracked_daily_deals(daily_deals)
+
+            # Last in this browser session, so a human check set off by a purchase
+            # cannot block the price checks above.
+            buy_queued(page, scraper, bot_wait)
 
         finally:
             page.close()
@@ -1323,6 +1419,8 @@ def check_deals(config: Config, db: Database, target_asin: str = None, force: bo
                         headed_page, db, check_delay, dry_run, domain=amazon_domain,
                         scraper=headed, force=force, cooldown_days=cooldown_days,
                         bot_wait=bot_wait_config)
+                    daily_deals = take_tracked_daily_deals(daily_deals)
+                    buy_queued(headed_page, headed, bot_wait_config)
                 finally:
                     headed_page.close()
             if not any(e['where'] == 'daily deals' and not e['resolved']
@@ -1342,6 +1440,15 @@ def check_deals(config: Config, db: Database, target_asin: str = None, force: bo
 
     tracked_deals, recommended_deals = assign_deal_sections(
         tracked_deals, daily_deals, recommended_deals)
+
+    # Never email a deal over the price cap, however big the discount. Dropped deals
+    # get no notification row, so they'd be emailed if the price falls under the cap.
+    before = len(tracked_deals) + len(recommended_deals)
+    tracked_deals = filter_by_email_price(tracked_deals, max_email_price)
+    recommended_deals = filter_by_email_price(recommended_deals, max_email_price)
+    over_cap = before - len(tracked_deals) - len(recommended_deals)
+    if over_cap:
+        logger.info(f"Left {over_cap} deal(s) over ${max_email_price:.2f} out of the email")
 
     # Cap how many deals go in one email. Enabling the re-notification cooldown
     # surfaces a large backlog of long-suppressed deals at once; sending the best
@@ -1376,7 +1483,8 @@ def check_deals(config: Config, db: Database, target_asin: str = None, force: bo
             password=config.get_email_password()
         )
 
-        html = EmailNotifier.generate_email_html(tracked_deals, recommended_deals=recommended_deals)
+        html = EmailNotifier.generate_email_html(tracked_deals, recommended_deals=recommended_deals,
+                                                 run_status=run_status_lines(RUN_STATS, BOT_CHECKS))
         today = datetime.now().strftime('%Y-%m-%d')
         subject = f"Kindle Deals {today}: {len(all_deals)} book(s) on sale!"
         to_address = config.get('email.to_address')
@@ -1391,12 +1499,16 @@ def check_deals(config: Config, db: Database, target_asin: str = None, force: bo
                 db.add_notification(deal['asin'], deal['current_price'])
     elif all_deals and dry_run:
         logger.info(f"DRY RUN: Would send email for {len(tracked_deals)} tracked + {len(recommended_deals)} recommended deals:")
+        for line in run_status_lines(RUN_STATS, BOT_CHECKS):
+            logger.info(f"  Status: {line}")
         for deal in tracked_deals:
             logger.info(f"  [Tracked] {deal['title']} (${deal['current_price']:.2f})")
         for deal in recommended_deals:
             logger.info(f"  [Recommended] {deal['title']} (${deal['current_price']:.2f})")
     else:
         logger.info("No deals found")
+        for line in run_status_lines(RUN_STATS, BOT_CHECKS):
+            logger.info(f"  Status: {line}")
 
     # After the email: stop tracking books we just bought (now owned)
     for asin in purchased_asins:
@@ -1412,11 +1524,6 @@ def check_deals(config: Config, db: Database, target_asin: str = None, force: bo
         except Exception as e:
             logger.error(f"Failed to send price-failure alert: {e}")
 
-    if needs_bot_check_alert(BOT_CHECKS):
-        try:
-            send_bot_check_alert(config, BOT_CHECKS, dry_run)
-        except Exception as e:
-            logger.error(f"Failed to send bot-check alert: {e}")
 
     # Samples of owned books are deleted by the cleanup step in check_all_deals.sh
     cleanup_count = len(db.get_sample_cleanup_candidates())

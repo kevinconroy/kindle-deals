@@ -22,7 +22,7 @@ Any deviation aborts without deleting.
 import logging
 import re
 from enum import Enum
-from typing import List, Optional, Tuple
+from typing import Callable, List, Optional, Tuple
 from urllib.parse import quote
 
 logger = logging.getLogger(__name__)
@@ -42,11 +42,37 @@ class Outcome(Enum):
     NOT_FOUND = 'not_found'
     NO_TITLE = 'no_title'
     DRY_RUN = 'dry_run'
+    UNVERIFIED = 'unverified'
+    BLOCKED = 'blocked'
     FAILED = 'failed'
 
 
 class SessionExpired(Exception):
     """The digital console redirected to sign-in; stop the whole run."""
+
+
+class BotCheckBlocked(Exception):
+    """Amazon's human check is blocking the console; stop the whole run."""
+
+
+# Called with (page, url) when a bot check is showing; returns True once a human
+# has cleared it and the page is reloaded. Never automates the check itself.
+BotCheckHandler = Callable[[object, str], bool]
+
+
+def is_console_bot_check(page) -> bool:
+    """True on Amazon's "I am human" checkpoint or "continue shopping" captcha page.
+
+    On 2026-11-15 the console served /checkpoint/continue after an hour of deal
+    scraping; undetected, every search looked empty ("found neither copy").
+    """
+    url = page.url or ''
+    if '/checkpoint/' in url or 'validateCaptcha' in url:
+        return True
+    try:
+        return page.locator('form[action*="captcha" i]').count() > 0
+    except Exception:
+        return False
 
 
 def search_term(title: str) -> str:
@@ -56,13 +82,16 @@ def search_term(title: str) -> str:
     Full titles with subtitles and series tags ("Blood Meridian: Or the Evening
     Redness in the West (Vintage International)") search unreliably; the part
     before the first ':' or '(' is enough, since matches are confirmed by ASIN.
-    The console also returns nothing when the term contains '&', '!', ',' or
-    dashes, so punctuation other than apostrophes becomes spaces.
+    The console also returns nothing when the term contains '&', '!', ',',
+    dashes or apostrophes, so punctuation becomes spaces and words with an
+    apostrophe ("You're", "Howl's") are dropped.
     """
     prefix = re.split(r'[:(]', title, maxsplit=1)[0]
     if not prefix.strip():
         prefix = title
-    return ' '.join(re.sub(r"[^\w']+", ' ', prefix).split())
+    words = re.sub(r"[^\w'\u2018\u2019]+", ' ', prefix).split()
+    kept = [w for w in words if not re.search(r"['\u2018\u2019]", w)]
+    return ' '.join(kept or [re.sub(r"['\u2018\u2019]", '', w) for w in words])
 
 
 def console_search_url(domain: str, term: str, view: str = ALL_VIEW) -> str:
@@ -77,8 +106,13 @@ def copies_present(checkbox_ids: List[str], asin: str) -> Tuple[bool, bool]:
 
 # --- DOM helpers (patched out in tests) ------------------------------------
 
-def open_search(page, url: str, action_delay: int) -> None:
-    """Load a console search page; raise SessionExpired on a sign-in page."""
+def open_search(page, url: str, action_delay: int,
+                on_bot_check: Optional[BotCheckHandler] = None) -> None:
+    """Load a console search page.
+
+    Raises SessionExpired on a sign-in page and BotCheckBlocked on a human check
+    that on_bot_check (if given) could not get cleared.
+    """
     page.goto(url)
     page.wait_for_load_state('domcontentloaded')
     try:
@@ -86,6 +120,14 @@ def open_search(page, url: str, action_delay: int) -> None:
     except Exception:
         pass  # empty result set; caller decides what that means
     page.wait_for_timeout(action_delay)
+    if is_console_bot_check(page):
+        if not (on_bot_check and on_bot_check(page, url)) or is_console_bot_check(page):
+            raise BotCheckBlocked(f"Amazon human check blocked the digital console: {page.url}")
+        page.wait_for_load_state('domcontentloaded')
+        try:
+            page.wait_for_selector(CHECKBOX_SELECTOR, timeout=10000)
+        except Exception:
+            pass
     if '/ap/signin' in page.url or page.locator('input[name="password"]').count() > 0:
         raise SessionExpired(f"Redirected to sign-in: {page.url}")
 
@@ -149,12 +191,16 @@ def click_delete_and_confirm(page, action_delay: int) -> bool:
 
 def delete_sample(page, asin: str, title: Optional[str], domain: str,
                   dry_run: bool = False, action_delay: int = 1000,
-                  verify_attempts: int = 6, verify_interval: int = 5000) -> Outcome:
+                  verify_attempts: int = 6, verify_interval: int = 5000,
+                  on_bot_check: Optional[BotCheckHandler] = None,
+                  settle_ms: int = 20000) -> Outcome:
     """
     Delete the sample of an owned book from the Amazon library.
 
     Never deletes unless the owned copy is visible alongside the sample.
-    Raises SessionExpired if the console demands a sign-in.
+    Raises SessionExpired if the console demands a sign-in, and BotCheckBlocked
+    if a human check blocks it before anything was deleted. A human check after
+    the delete returns UNVERIFIED (the next run confirms it).
     """
     if not title:
         logger.warning(f"{asin}: no title in database, cannot search the console")
@@ -164,7 +210,7 @@ def delete_sample(page, asin: str, title: Optional[str], domain: str,
     url = console_search_url(domain, term)
     sample_id = asin + SAMPLE_SUFFIX
 
-    open_search(page, url, action_delay)
+    open_search(page, url, action_delay, on_bot_check)
     has_owned, has_sample = copies_present(visible_checkbox_ids(page), asin)
     if not has_owned and not has_sample:
         logger.warning(f"{asin}: console search for {term!r} found neither copy")
@@ -179,7 +225,7 @@ def delete_sample(page, asin: str, title: Optional[str], domain: str,
         logger.info(f"DRY RUN: would delete sample {asin} ({title})")
         return Outcome.DRY_RUN
 
-    open_search(page, console_search_url(domain, term, SAMPLES_VIEW), action_delay)
+    open_search(page, console_search_url(domain, term, SAMPLES_VIEW), action_delay, on_bot_check)
     ids = visible_checkbox_ids(page)
     if sample_id not in ids or any(not i.endswith(SAMPLE_SUFFIX) for i in ids):
         logger.error(f"{asin}: Samples view not as expected ({ids}), aborting")
@@ -197,10 +243,17 @@ def delete_sample(page, asin: str, title: Optional[str], domain: str,
         return Outcome.FAILED
 
     # Amazon removes the item asynchronously; it can still list for a few seconds.
+    # Reloading straight after the delete reliably drew the human check
+    # (2026-11-15/16), so let it settle first.
+    page.wait_for_timeout(settle_ms)
     for attempt in range(verify_attempts):
         if attempt:
             page.wait_for_timeout(verify_interval)
-        open_search(page, url, action_delay)
+        try:
+            open_search(page, url, action_delay, on_bot_check)
+        except BotCheckBlocked:
+            logger.error(f"{asin}: delete clicked, but a human check blocked verification")
+            return Outcome.UNVERIFIED
         has_owned, has_sample = copies_present(visible_checkbox_ids(page), asin)
         if has_owned and not has_sample:
             logger.info(f"Deleted sample {asin} ({title})")
