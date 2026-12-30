@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Daily Kindle deals run at 6:00 AM. If the Mac is asleep then, launchd runs it
+  as soon as the Mac wakes (cron would skip the day).
+  Install:   cp launchd/com.kindle-deals.daily.plist ~/Library/LaunchAgents/
+             launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.kindle-deals.daily.plist
+  Uninstall: launchctl bootout gui/$(id -u)/com.kindle-deals.daily
+  Edit the paths below if the repo is not at /Users/kconroy/Sites/kindle-deals.
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.kindle-deals.daily</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/bash</string>
+        <string>/Users/kconroy/Sites/kindle-deals/scheduled_run.sh</string>
+    </array>
+    <key>WorkingDirectory</key>
+    <string>/Users/kconroy/Sites/kindle-deals</string>
+    <key>StartCalendarInterval</key>
+    <dict>
+        <key>Hour</key>
+        <integer>6</integer>
+        <key>Minute</key>
+        <integer>0</integer>
+    </dict>
+    <key>RunAtLoad</key>
+    <false/>
+    <key>StandardOutPath</key>
+    <string>/Users/kconroy/Library/Logs/kindle-deals.log</string>
+    <key>StandardErrorPath</key>
+    <string>/Users/kconroy/Library/Logs/kindle-deals.log</string>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    </dict>
+</dict>
+</plist>

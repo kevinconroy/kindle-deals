@@ -117,11 +117,25 @@ python src/cleanup_samples.py --delete --dry-run          # verify only, delete 
 python src/cleanup_samples.py --delete --asin B003XT60E0  # one book (repeatable)
 ```
 
-### Cron Schedule
+### Schedule (LaunchAgent, not cron)
+
+The daily run is the LaunchAgent `com.kindle-deals.daily` (`launchd/com.kindle-deals.daily.plist`,
+installed in `~/Library/LaunchAgents`). At 6:00 AM it runs `scheduled_run.sh`: on Sundays a
+library sync plus the deal check, on other days the deal check only (`--skip-sync`). One job, not
+two, so a Mac waking after both times never runs the sync and the check together on the same
+browser profile, and a lock (`~/.kindle-deals/run.lock`) skips a second run while one is going.
+The log is `~/Library/Logs/kindle-deals.log`.
+
+Cron was dropped on 2026-12-30: cron skips a job while the Mac is asleep and never runs it
+later (lid closed at 6 AM → no run that day), and the old `/tmp/kindle-deals.log` was wiped by
+the reboot. launchd runs a missed calendar job as soon as the Mac wakes, and a LaunchAgent runs
+in the login session, so the headed sync/cleanup browser can open.
 
 ```bash
-# Run complete workflow (sync + check deals) at 5 AM daily
-0 5 * * * cd /path/to/kindle-deals && ./check_all_deals.sh
+cp launchd/com.kindle-deals.daily.plist ~/Library/LaunchAgents/
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.kindle-deals.daily.plist
+launchctl kickstart gui/$(id -u)/com.kindle-deals.daily      # run now
+launchctl bootout gui/$(id -u)/com.kindle-deals.daily        # uninstall
 ```
 
 **IMPORTANT — `sync_library.py` is unreliable unattended.** Amazon intermittently
@@ -139,9 +153,8 @@ a visible browser; `check_deals.py` still uses `scraping.headless: true`, since 
 product pages it scrapes have never shown this problem.
 
 **macOS caveat:** a cron job may not have access to the GUI session, so a headed browser
-launched from cron can fail to open. If the weekly sync still fails after this change,
-move it to a LaunchAgent (`~/Library/LaunchAgents`), which runs inside the user's login
-session.
+launched from cron can fail to open. The schedule is now a LaunchAgent (see Schedule above),
+which runs inside the user's login session.
 
 `check_deals.py` is unaffected — the product and book-deals pages it uses work from the
 saved session indefinitely.
