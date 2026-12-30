@@ -8,6 +8,15 @@ Kindle Deals Monitor is a Python application that tracks price changes on Kindle
 
 ## Quick Start Commands
 
+### Python version
+
+The venv uses Homebrew's **Python 3.11** (`/usr/local/opt/python@3.11`). It was Python 3.7.3
+from pyenv until 2026-12-30: that build links Homebrew's `openssl@1.1`, which Homebrew removed
+on 2026-12-29, so `ssl` failed to import and the run did all its work but could not send the
+email. `scheduled_run.sh` now checks `import ssl` before starting and shows a macOS notification
+when a run fails. To rebuild: `rm -rf venv && python3.11 -m venv venv && venv/bin/pip install
+-r requirements.txt` (Playwright 1.35 reuses the Chromium in `~/Library/Caches/ms-playwright`).
+
 ### Development Setup
 ```bash
 # One-line setup

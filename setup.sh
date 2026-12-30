@@ -9,7 +9,10 @@ echo
 # Create virtual environment if it doesn't exist
 if [ ! -d "venv" ]; then
     echo "Creating virtual environment..."
-    python3 -m venv venv
+    # Prefer Homebrew's Python 3.11: pyenv's 3.7.3 links Homebrew openssl@1.1,
+    # which Homebrew removed (2026-12-29), leaving it with no SSL (no email).
+    PY=$(command -v python3.11 || command -v python3)
+    "$PY" -m venv venv
 fi
 
 # Activate virtual environment

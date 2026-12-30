@@ -31,6 +31,20 @@ fi
 echo $$ > "$LOCK_DIR/pid"
 trap 'rm -rf "$LOCK_DIR"' EXIT
 
+# Shown on the Mac when a run can't do its job (an email alert can't help when
+# email is what is broken).
+notify() {
+    osascript -e "display notification \"$1\" with title \"Kindle Deals\"" >/dev/null 2>&1
+}
+
+# 2026-12-29: Homebrew removed openssl@1.1, the old Python 3.7 lost SSL, and the
+# run did all its work but could not send the email. Check before a 2.5 h run.
+if ! venv/bin/python -c "import ssl, smtplib" 2>/dev/null; then
+    echo "$(date '+%Y-%m-%d %H:%M:%S') - scheduled_run: venv Python cannot load SSL - email would fail; not running"
+    notify "Daily run skipped: Python in venv has no SSL (email would fail). Rebuild the venv."
+    exit 1
+fi
+
 echo "$(date '+%Y-%m-%d %H:%M:%S') - scheduled_run: starting"
 if [ "$(date +%u)" = "7" ]; then
     ./check_all_deals.sh
@@ -39,4 +53,7 @@ else
 fi
 STATUS=$?
 echo "$(date '+%Y-%m-%d %H:%M:%S') - scheduled_run: finished (exit $STATUS)"
+if [ "$STATUS" != "0" ]; then
+    notify "Daily run had errors (exit $STATUS) - see ~/Library/Logs/kindle-deals.log"
+fi
 exit $STATUS
