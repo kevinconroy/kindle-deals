@@ -221,6 +221,11 @@ The application consists of these main modules:
    - Buys eligible tracked samples (≤ configurable `max_price`) when Amazon Rewards points fully cover the price
    - Ticks the points checkbox (`#balance-checkbox-0`) and clicks "Buy now with 1-Click" (`#one-click-button`)
    - SAFETY: treats the points-label amount ("Use $X.XX (N points)") as the authoritative charge, not the scraped price. Aborts (never buys) if the charge exceeds `max_points`, if the charge doesn't match the scraped on-sale price within a cent (wrong price / not actually on sale / partial coverage), or if `payment.applicableBalances[0]=ExternalPoints` is not confirmed in the buyOneClick form before clicking. The checkbox has no name/value; its handler injects that field ~0.5s after ticking, so the code waits for and re-verifies it.
+   - The points label is recognized by `is_points_label()` ("Use $X (N points) of Amazon ...
+     Rewards ..."). Amazon renamed "Amazon Rewards Visa Card points" to "Amazon Visa Rewards
+     points" in early 2026-12; the old exact-phrase match then failed every purchase as "no points
+     checkbox" (nothing auto-bought from Dec 2 to Dec 30). "no points checkbox" in the email
+     therefore usually means the label wording changed again, not that points ran out
    - Confirms the order before recording it; never touches the adjacent audiobook checkbox
    - 1-Click is instant (no review page); writes before/after screenshots to the session dir
    - Purchases are deferred to the end of the Phase 1/2 browser session (`run_queued_purchases()`),

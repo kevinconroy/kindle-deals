@@ -13,7 +13,12 @@ logger = logging.getLogger(__name__)
 
 POINTS_CHECKBOX = '#balance-checkbox-0'
 BUY_NOW_BUTTON = '#one-click-button'
-POINTS_LABEL_PHRASE = 'Amazon Rewards Visa Card points'
+# Shared by every wording Amazon has used for the card-points label:
+#   "Use $9.99 (999 points) of Amazon Rewards Visa Card points"   (until ~2026-12)
+#   "Use $12.99 (1299 points) of Amazon Visa Rewards points"      (since ~2026-12)
+POINTS_LABEL_PHRASE = 'points) of Amazon'
+_POINTS_LABEL_RE = re.compile(
+    r'Use \$[\d,]+(?:\.\d{2})? \([\d,]+ points\) of Amazon\b.*\bRewards\b', re.IGNORECASE)
 
 # Signals that an order succeeded / the book is now owned
 CONFIRM_SELECTORS = [
@@ -37,6 +42,12 @@ def parse_points_amount(label_text: Optional[str]) -> Optional[float]:
     return float(match.group(1))
 
 
+def is_points_label(text: Optional[str]) -> bool:
+    """True if text is the card-points label ("Use $X (N points) of Amazon ...
+    Rewards ..."), not the Kindle Rewards, "You Earn" or audiobook lines."""
+    return bool(_POINTS_LABEL_RE.search(text or ''))
+
+
 def get_points_label_text(page) -> Optional[str]:
     """Read the full points-checkbox label text, e.g.
     'Use $9.99 (999 points) of Amazon Rewards Visa Card points'.
@@ -50,7 +61,8 @@ def get_points_label_text(page) -> Optional[str]:
         )
         if container.count() == 0:
             return None
-        return container.first.inner_text().strip()
+        text = container.first.inner_text().strip()
+        return text if is_points_label(text) else None
     except Exception as e:
         logger.debug(f"get_points_label_text failed: {e}")
         return None

@@ -19,6 +19,25 @@ def test_parse_points_amount_no_match_returns_none():
     assert purchaser.parse_points_amount(None) is None
 
 
+def test_points_label_recognizes_old_and_new_wording():
+    """2026-12: Amazon renamed "Amazon Rewards Visa Card points" to "Amazon Visa
+    Rewards points"; the old phrase match failed every purchase since Dec 2 as
+    "no points checkbox"."""
+    assert purchaser.is_points_label(
+        "Use $9.99 (999 points) of Amazon Rewards Visa Card points Learn More")
+    assert purchaser.is_points_label(
+        "Use $12.99 (1299 points) of Amazon Visa Rewards points Learn More")
+    assert purchaser.is_points_label("Use $1,012.99 (101,299 points) of Amazon Visa Rewards points")
+
+
+def test_points_label_rejects_other_buybox_lines():
+    assert not purchaser.is_points_label("Redeem 300 pts for a $3.00 reward. (Balance: 375 pts) Details")
+    assert not purchaser.is_points_label("Add an audiobook $6.09 $27.55")
+    assert not purchaser.is_points_label("You Earn: 39 pts Details")
+    assert not purchaser.is_points_label("")
+    assert not purchaser.is_points_label(None)
+
+
 class _DummyPage:
     """Stand-in page; attempt_purchase's DOM access is monkeypatched away."""
     pass
