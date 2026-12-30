@@ -509,3 +509,42 @@ def test_assign_deal_sections_dedupes_within_tracked():
     tracked = [{'asin': 'B01N3MPFHR'}, {'asin': 'B01N3MPFHR'}, {'asin': 'B0OTHER001'}]
     tracked_out, _ = check_deals.assign_deal_sections(tracked, [], [])
     assert [d['asin'] for d in tracked_out] == ['B01N3MPFHR', 'B0OTHER001']
+
+
+def _run_paced(monkeypatch, results, pause=0.0, concurrency=1):
+    import asyncio, time as _t
+    monkeypatch.setattr(check_deals, 'pause_seconds', lambda ms: pause)
+    calls = []
+
+    async def scrape(page, asin):
+        calls.append((asin, _t.monotonic()))
+        return results(asin)
+
+    pages = [object() for _ in range(concurrency)]
+    out = asyncio.run(check_deals.run_paced_scrapes(
+        [f'A{i}' for i in range(30)], pages, scrape, check_delay=5000))
+    return calls, out
+
+
+def test_paced_scrapes_stop_after_repeated_human_checks(monkeypatch):
+    """2026-12-30: after a purchase every recommendation hit the human check, and
+    Phase 3 kept loading ~1 page/s - a bot check didn't count as an error."""
+    calls, out = _run_paced(monkeypatch, lambda asin: {'session_invalid': True})
+    assert len(calls) == check_deals.MAX_CONSECUTIVE_ERRORS * 2
+    assert len(out) == 30
+    assert all(info.get('session_invalid') or info.get('transient_error') for _, info in out)
+
+
+def test_paced_scrapes_pause_between_page_loads(monkeypatch):
+    """The pause has to hold the tab: sleeping after returning it to the pool let
+    the next task load a page immediately, so Phase 3 was never paced."""
+    calls, _ = _run_paced(monkeypatch, lambda asin: {'title': asin}, pause=0.02)
+    gaps = [b[1] - a[1] for a, b in zip(calls, calls[1:])]
+    assert len(calls) == 30
+    assert min(gaps) >= 0.018
+
+
+def test_paced_scrapes_success_resets_error_streak(monkeypatch):
+    seq = iter([{'transient_error': True}] * 9 + [{'title': 'ok'}] + [{'transient_error': True}] * 20)
+    calls, _ = _run_paced(monkeypatch, lambda asin: next(seq))
+    assert len(calls) == 20  # 9 errors, 1 success, then 10 errors before stopping

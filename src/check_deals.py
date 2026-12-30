@@ -885,6 +885,57 @@ async def _async_scrape_book_info(page, asin: str, domain: str = 'amazon.com') -
         return None
 
 
+async def run_paced_scrapes(asins: List[str], pages: list, scrape, check_delay: int
+                            ) -> List[Any]:
+    """
+    Scrape each ASIN on a fixed pool of pages, paced and with a circuit breaker.
+
+    - Each worker sleeps `pause_seconds(check_delay)` while still holding its page,
+      so with N pages there are at most N page loads per pause. (Sleeping after
+      returning the page let the next task load immediately: Phase 3 was unpaced.)
+    - Amazon error pages (`transient_error`) and human-check / sign-in pages
+      (`session_invalid`) both count toward the error streak; after
+      MAX_CONSECUTIVE_ERRORS * 2 in a row the remaining ASINs are returned as
+      TRANSIENT_ERROR without loading anything, and are retried next run.
+      2026-12-30: after a 1-Click every recommendation hit the human check and
+      Phase 3 kept loading about one page a second.
+
+    Returns asyncio.gather results: (asin, info_or_None) tuples or exceptions.
+    """
+    page_pool: asyncio.Queue = asyncio.Queue()
+    for page in pages:
+        page_pool.put_nowait(page)
+    state = {'errors': 0, 'checked': 0}
+
+    async def scrape_one(asin: str):
+        page = await page_pool.get()
+        result = None
+        try:
+            if state['errors'] >= MAX_CONSECUTIVE_ERRORS * 2:
+                return (asin, dict(TRANSIENT_ERROR))  # throttled: stop hitting Amazon
+            logger.debug(f"Scraping recommendation: {asin}")
+            try:
+                result = await scrape(page, asin)
+            except Exception as e:
+                logger.error(f"Worker error for {asin}: {e}")
+            if result and (result.get('transient_error') or result.get('session_invalid')):
+                state['errors'] += 1
+                if state['errors'] == MAX_CONSECUTIVE_ERRORS * 2:
+                    logger.warning(f"{state['errors']} blocked/error pages in a row - stopping "
+                                   "recommendation checks; the rest are retried next run")
+            elif result is not None:
+                state['errors'] = 0
+            state['checked'] += 1
+            if state['checked'] % 10 == 0:
+                logger.info(f"Progress: {state['checked']}/{len(asins)} recommendations checked")
+            await asyncio.sleep(pause_seconds(check_delay))  # pace while holding the page
+            return (asin, result)
+        finally:
+            page_pool.put_nowait(page)
+
+    return await asyncio.gather(*(scrape_one(a) for a in asins), return_exceptions=True)
+
+
 async def _async_scrape_recommendations(session_path: str, headless: bool,
                                          page_timeout: int, rec_asins: List[str],
                                          check_delay: int, concurrency: int,
@@ -897,7 +948,6 @@ async def _async_scrape_recommendations(session_path: str, headless: bool,
     from playwright.async_api import async_playwright
 
     results = []
-    checked_count = 0
 
     async with async_playwright() as p:
         browser = await p.chromium.launch(headless=headless)
@@ -906,43 +956,16 @@ async def _async_scrape_recommendations(session_path: str, headless: bool,
         )
         context.set_default_timeout(page_timeout)
 
-        # Pre-create a fixed pool of pages and reuse them — avoids per-ASIN
-        # page creation/teardown overhead that causes CPU spikes
-        page_pool: asyncio.Queue = asyncio.Queue()
-
-        consecutive_errors = 0
-
-        async def scrape_one(asin: str):
-            nonlocal checked_count, consecutive_errors
-            if consecutive_errors >= MAX_CONSECUTIVE_ERRORS * 2:
-                return (asin, dict(TRANSIENT_ERROR))  # throttled: don't keep hitting Amazon
-            page = await page_pool.get()
-            result = None
-            try:
-                logger.debug(f"Scraping recommendation: {asin}")
-                result = await _async_scrape_book_info(page, asin, domain=domain)
-                if result and result.get('transient_error'):
-                    consecutive_errors += 1
-                else:
-                    consecutive_errors = 0
-                checked_count += 1
-                if checked_count % 10 == 0:
-                    logger.info(f"Progress: {checked_count}/{len(rec_asins)} recommendations checked")
-            except Exception as e:
-                logger.error(f"Worker error for {asin}: {e}")
-            finally:
-                await page_pool.put(page)
-            await asyncio.sleep(pause_seconds(check_delay))
-            return (asin, result)
-
+        # A fixed pool of pages, reused — avoids per-ASIN page creation/teardown
+        # overhead that causes CPU spikes
         pages = []
         try:
             pages = [await context.new_page() for _ in range(concurrency)]
-            for p_obj in pages:
-                await page_pool.put(p_obj)
 
-            tasks = [scrape_one(asin) for asin in rec_asins]
-            raw_results = await asyncio.gather(*tasks, return_exceptions=True)
+            async def scrape(page, asin):
+                return await _async_scrape_book_info(page, asin, domain=domain)
+
+            raw_results = await run_paced_scrapes(rec_asins, pages, scrape, check_delay)
 
             # Handle exceptions (CancelledError is BaseException, not caught by inner try/except)
             results = []
@@ -965,6 +988,7 @@ async def _async_scrape_recommendations(session_path: str, headless: bool,
             if info is not None
             and isinstance(info, dict)
             and not info.get('session_invalid')
+            and not info.get('transient_error')
         )
         if successful > 0:
             await context.storage_state(path=session_path)

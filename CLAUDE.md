@@ -325,7 +325,13 @@ The application consists of these main modules:
      unless Phase 1 already found it the same run (`split_tracked_daily_deals(already_found=...)`);
      `assign_deal_sections()` also dedupes Tracked. 2026-12-14: Rabbit Cake was found by both
      phases and was queued, emailed and notified twice
-   - Phase 3: Parallel recommendation price checking using ThreadPoolExecutor with configurable concurrency
+   - Phase 3: Recommendation price checking with async Playwright on a pool of
+     `recommendation_concurrency` pages (`run_paced_scrapes()`). Each worker pauses while still
+     holding its page, so the pool really is paced; before 2026-12-30 the pause came after the page
+     was returned, and Phase 3 ran unpaced. Human-check, sign-in and Amazon error pages all count
+     toward a streak; after 10 in a row the rest are skipped (not recorded, retried next run). On
+     2026-12-30 the human check that followed a 1-Click blocked every recommendation and Phase 3
+     kept loading about one page a second
    - Supports `--skip-samples`, `--skip-daily`, and `--skip-recommendations` flags for granular control
 3. **send_notification.py** - Sends test email notifications
 4. **cleanup_samples.py** - Lists samples with an owned copy; `--delete` removes them from Amazon
@@ -514,7 +520,7 @@ Configuration is stored in `config.yaml` (created from `config.yaml.example`).
 - `headless`: Run browser in headless mode
 - `page_load_timeout`: Page load timeout in milliseconds
 - `element_timeout`: Element wait timeout in milliseconds
-- `check_delay`: Delay between page loads in ms (default 5000), plus up to 60% random jitter (`pause_seconds()`). The unattended 6 AM run relies on a slow, irregular pace to avoid Amazon's human check; recommendations also use `deals.recommendation_concurrency: 1`. A full run takes about 2 hours
+- `check_delay`: Delay between page loads in ms (default 5000), plus up to 60% random jitter (`pause_seconds()`). The unattended 6 AM run relies on a slow, irregular pace to avoid Amazon's human check; recommendations also use `deals.recommendation_concurrency: 1`. A full run takes about 2.5 hours
 - `action_delay`: Delay between page actions
 - `bot_check_wait_seconds`: In a visible browser, how long to wait for you to complete Amazon's
   human check before skipping the page (default 300; 0 = never wait)
